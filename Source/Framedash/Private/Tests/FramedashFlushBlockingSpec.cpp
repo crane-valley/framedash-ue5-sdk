@@ -52,6 +52,12 @@
 
 namespace
 {
+	FFilePersistence FlushBlockingSpecQueue()
+	{
+		return FFilePersistence(FFilePersistence::QueueFilePathFor(
+			TEXT("http://127.0.0.1:1"), TEXT("dummy-key")));
+	}
+
 	int32 CountFlushBlockingEventsByName(
 		const TArray<FFramedashEvent>& Events,
 		const TCHAR* Name)
@@ -104,12 +110,14 @@ void FFramedashFlushBlockingSpec::Define()
 		Settings->bCaptureCameraRotation = false;
 		Settings->bTrackDiskIo = false;
 
-		FFilePersistence().Clear();
+		FlushBlockingSpecQueue().Clear();
+		FFilePersistence(FFilePersistence::LegacyQueueFilePath()).Clear();
 	});
 
 	AfterEach([this]()
 	{
-		FFilePersistence().Clear();
+		FlushBlockingSpecQueue().Clear();
+		FFilePersistence(FFilePersistence::LegacyQueueFilePath()).Clear();
 
 		UFramedashSettings* Settings = GetMutableDefault<UFramedashSettings>();
 		Settings->bAutoInitialize = bSavedAutoInitialize;
@@ -165,7 +173,7 @@ void FFramedashFlushBlockingSpec::Define()
 		TestTrue(TEXT("still initialized after a timeout"), Subsystem->IsInitialized());
 
 		Subsystem->Deinitialize();
-		const TArray<FFramedashEvent> Persisted = FFilePersistence().Load();
+		const TArray<FFramedashEvent> Persisted = FlushBlockingSpecQueue().Load();
 		TestEqual(TEXT("blocking_event persisted after timeout"),
 			CountFlushBlockingEventsByName(Persisted, TEXT("blocking_event")), 1);
 		TestEqual(TEXT("session_start persisted after timeout"),
@@ -247,7 +255,7 @@ void FFramedashFlushBlockingSpec::Define()
 		// blocking harness. Teardown must still persist exactly one copy of the tracked
 		// batch, proving the late/retry path did not duplicate in-flight bookkeeping.
 		Subsystem->Deinitialize();
-		const TArray<FFramedashEvent> Persisted = FFilePersistence().Load();
+		const TArray<FFramedashEvent> Persisted = FlushBlockingSpecQueue().Load();
 		TestEqual(TEXT("async event persisted exactly once"),
 			CountFlushBlockingEventsByName(Persisted, TEXT("async_before_blocking")), 1);
 		TestEqual(TEXT("async session_start persisted exactly once"),
@@ -295,7 +303,7 @@ void FFramedashFlushBlockingSpec::Define()
 			Subsystem->IsInitialized());
 
 		Subsystem->Deinitialize();
-		const TArray<FFramedashEvent> Persisted = FFilePersistence().Load();
+		const TArray<FFramedashEvent> Persisted = FlushBlockingSpecQueue().Load();
 		TestEqual(TEXT("all byte-split events persist exactly once"),
 			CountFlushBlockingEventsByName(Persisted, TEXT("blocking_heavy")),
 			HeavyEventCount);
@@ -315,7 +323,7 @@ void FFramedashFlushBlockingSpec::Define()
 		// The dead-loopback retry remains tracked after the deadline; no speculative buffer
 		// copy is created. This harness cannot produce a late 2xx or permanent 4xx, so it
 		// verifies the other terminal path: immediate teardown clears the in-flight map via
-		// PersistInFlightBatches, and FNullPersistence keeps the queue-off result volatile.
+		// TakeUnpersistedEvents, and FNullPersistence keeps the queue-off result volatile.
 		Subsystem->InitializeTelemetry(TEXT("dummy-key"), TEXT("http://127.0.0.1:1"), TEXT("test-build"), TEXT(""));
 		Subsystem->Track(TEXT("blocking_event_no_queue"));
 
@@ -326,7 +334,7 @@ void FFramedashFlushBlockingSpec::Define()
 		// Teardown must settle the still-tracked batch without persistence or a crash.
 		Subsystem->Deinitialize();
 		TestFalse(TEXT("no longer initialized after teardown"), Subsystem->IsInitialized());
-		const TArray<FFramedashEvent> Persisted = FFilePersistence().Load();
+		const TArray<FFramedashEvent> Persisted = FlushBlockingSpecQueue().Load();
 		TestEqual(TEXT("nothing persisted when the offline queue is disabled"), Persisted.Num(), 0);
 
 		Subsystem->RemoveFromRoot();
@@ -356,7 +364,7 @@ void FFramedashFlushBlockingSpec::Define()
 		TestTrue(TEXT("still initialized after a large blocking flush"), Subsystem->IsInitialized());
 
 		Subsystem->Deinitialize();
-		const TArray<FFramedashEvent> Persisted = FFilePersistence().Load();
+		const TArray<FFramedashEvent> Persisted = FlushBlockingSpecQueue().Load();
 		TestEqual(TEXT("all bulk events survive the capped multi-wave flush"),
 			CountFlushBlockingEventsByName(Persisted, TEXT("bulk_event")), BulkCount);
 		TestEqual(TEXT("session_start survives"),

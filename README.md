@@ -10,7 +10,7 @@ Unreal Engine 5 plugin for collecting game telemetry and sending it to the Frame
 
 ## Requirements
 
-- Unreal Engine 5.3 or newer. This is a source plugin that compiles against the Unreal Engine version of your project. Release zips are published per engine version (`-ue5.3` ... `-ue5.8`) with `EngineVersion` pinned and prebuilt Win64 editor binaries -- install the zip matching your engine. Building from the repository source instead works on any supported 5.x (the source descriptor does not pin `EngineVersion`). Build-verified on UE 5.3, 5.4, 5.5, and 5.6. Note: the credential-leaking cross-origin redirect detection in the transport requires `IHttpBase::GetEffectiveURL` (UE 5.4+); on UE 5.3 that one defense is compiled out, and the rest of the SDK is unaffected.
+- Unreal Engine 5.3 or newer. This is a source plugin that compiles against the Unreal Engine version of your project. Release zips are published per engine version (`-ue5.3` ... `-ue5.8`) with `EngineVersion` pinned and prebuilt Win64 editor binaries -- install the zip matching your engine. Building from the repository source instead works on any supported 5.x (the source descriptor does not pin `EngineVersion`). The release workflow builds the plugin for Win64 and Android on UE 5.3, 5.4, 5.5, 5.6, 5.7, and 5.8 for every release tag. Pull-request CI builds a sample: UE 5.3 (Win64 only) and UE 5.6, 5.7, and 5.8 (Win64 and Android). Note: the credential-leaking cross-origin redirect detection in the transport requires `IHttpBase::GetEffectiveURL` (UE 5.4+); on UE 5.3 that one defense is compiled out, and the rest of the SDK is unaffected.
 
 ## Structure
 
@@ -48,8 +48,9 @@ The UE5 SDK uses [nanopb](https://github.com/nanopb/nanopb) to serialize Protobu
 ### Regenerating nanopb Code
 
 ```bash
-# Prerequisites (one-time)
-pip install nanopb==0.4.9.1
+# Prerequisites (one-time): hash-pinned nanopb + protobuf in a fresh virtualenv
+python -m venv ~/.venvs/nanopb && . ~/.venvs/nanopb/bin/activate  # Windows: ~/.venvs/nanopb/Scripts/Activate.ps1
+pip install --require-hashes --only-binary=:all: -r packages/proto/scripts/requirements-nanopb.txt
 
 # Generate
 pnpm --filter @framedash/proto generate:nanopb
@@ -83,10 +84,35 @@ splits oversized serialized requests to respect its payload limit.
 
 ## Offline Queue
 
-The SDK persists unsent events to `Project/Saved/Framedash/offline-queue.json`
-when the game shuts down with buffered telemetry or when a transient send
-failure exhausts retries. The queue is restored on the next SDK initialization
-and replayed through the normal batch path.
+The SDK persists unsent events to
+`Project/Saved/Framedash/offline-queue-<hash>.json` when the game shuts down
+with buffered telemetry, when the app moves to the background on mobile, or
+when a transient send failure exhausts retries. On iOS, background persistence
+triggers on will-deactivate rather than will-enter-background. The queue is
+restored on the next SDK initialization and replayed through the normal batch
+path. When backgrounding persists events while the queue file holds only the
+in-memory persisted prefix, those events remain in the buffer and are delivered
+on resume in the same process; if the file also holds events not in memory, they
+are delivered on the next launch. Nothing is reloaded from disk on resume.
+
+Queue writes run in order on a background worker; shutdown and backgrounding
+wait for them on the game thread. A rewrite interrupted by a crash leaves its
+temporary file behind; if the queue file is missing at startup, the newest
+temporary file that parses is adopted. The queue is capped at 1,000 events; the cap
+never trims the head, and refused events stay in the event buffer, where later
+flushes try to send them again; they can be lost if the process terminates
+before they are sent or saved. Within one
+process only one instance writes a given queue file; a second GameInstance
+with the same endpoint and API key (for example a PIE client) runs without
+offline persistence.
+
+`<hash>` is an FNV-1a hash of the endpoint URL and API key (the same scheme as
+the Unity SDK), so events queued against one project or environment are never
+sent to another after a configuration change or key rotation. A queue file
+written by an earlier SDK version (`offline-queue.json`) is renamed to the
+queue file of the first configuration that initializes after the upgrade,
+unless that configuration already has a queue file; then the legacy file is
+left untouched and not merged.
 
 Offline queueing is enabled by default. To disable disk persistence, set:
 
@@ -95,12 +121,16 @@ Offline queueing is enabled by default. To disable disk persistence, set:
 bEnableOfflineQueue=False
 ```
 
-The persisted queue is capped at 1,000 events; when full, the oldest persisted
-events are dropped first so gameplay is never blocked by telemetry.
+The persisted queue is capped at 1,000 events; when it is full, events already
+in the queue keep their place and incoming events it cannot take are not
+written; they stay in the in-memory event buffer, where later flushes try to
+send them again, and can be lost if the process ends before they are sent or
+saved. During play, queue writes run on a background worker and do not block
+gameplay; only shutdown and backgrounding wait for them.
 
 ## Performance Collection
 
-Uses `FApp::GetDeltaTime()` for wall-clock frame time. GPU time is collected via `RHIGetGPUFrameCycles()` and converted to milliseconds. Game thread and render thread timing use `GGameThreadTime` / `GRenderThreadTime` globals from the RenderCore module. See [Frame Timing Metrics Guide](../../docs/en/frame-timing-metrics.md) for details on available metrics and collection APIs.
+Uses `FApp::GetDeltaTime()` for wall-clock frame time. GPU time is collected via `RHIGetGPUFrameCycles()` and converted to milliseconds. Game thread and render thread timing use `GGameThreadTime` / `GRenderThreadTime` globals from the RenderCore module. See the [Automatically Collected Data](https://docs.framedash.dev/en/sdk/unreal/#automatically-collected-data) section of the UE5 SDK guide for details on the collected frame-timing metrics.
 
 ## Field Limits
 
@@ -158,7 +188,7 @@ Enable it under **Project Settings > Plugins > Framedash > Track Disk IO**, or s
 
 **IoDispatcher / Nanite bypass caveat:** the IoDispatcher/IoStore path (zen loader, Nanite streaming, bulk data) and async reads bypass `IPlatformFile` on some platforms, so the automatic counters **undercount** Nanite-heavy or async-streamed I/O. Nanite-specific streaming metrics are deferred to a later phase.
 
-**Self-exclusion caveat:** the SDK's own offline-queue file (`Project/Saved/Framedash/offline-queue.json`) is read through the same wrapper, so the SDK excludes its own persistence reads from the counters (via a thread-local suppression scope around the read). This prevents a false `io.read_*` spike in sessions that recover persisted telemetry; those reads are therefore not reflected in `io.*`.
+**Self-exclusion caveat:** the SDK's own offline-queue file (`Project/Saved/Framedash/offline-queue-<hash>.json`) is read through the same wrapper, so the SDK excludes its own persistence reads from the counters (via a thread-local suppression scope around the read). This prevents a false `io.read_*` spike in sessions that recover persisted telemetry; those reads are therefore not reflected in `io.*`.
 
 ### Manual feed (`ReportIoSample`)
 
@@ -256,6 +286,9 @@ No C++ code required. The subsystem reads these settings on startup.
 These settings are also editable in **Project Settings > Plugins > Framedash**.
 
 The editor heatmap uses separate settings under **Editor Preferences > Plugins > Framedash Heatmap** for its API URL, project ID, read key, and display options.
+A read key from `FRAMEDASH_ANALYTICS_API_KEY` is available to the default origin or
+to the base URL in `FRAMEDASH_API_BASE_URL`, which overrides the preference.
+For a self-hosted API, set the base URL in the environment before launching the editor or enter the read key in Editor Preferences.
 
 **Option B — Manual Initialize from C++ or Blueprint:**
 
@@ -401,6 +434,145 @@ reports only the budget overrun. Guarantees:
   after the call returns either way.
 
 `FlushBlocking` is Blueprint-callable.
+
+## Collecting Only After Consent
+
+The SDK collects nothing until it is initialized, so a game that needs the
+player's consent first initializes it after the player has agreed:
+
+- Turn **Auto Initialize** off in **Project Settings > Plugins > Framedash**
+  (`bAutoInitialize=False`). With it on and an API key set, the subsystem
+  initializes itself when the game instance starts.
+- Call `InitializeTelemetry()` once the player has consented.
+
+Until then the subsystem does nothing: there is no session, the offline queue
+file is not read, and no request is made. Calls made before that drop their
+input (`Track()` logs a warning).
+
+To stop collection, discard buffered data, or delete the offline queue file,
+see [Handling Consent Withdrawal](#handling-consent-withdrawal).
+
+## Handling Consent Withdrawal
+
+If a player withdraws consent while the game is running, call
+`ShutdownAndDiscardTelemetry()` on the Framedash subsystem:
+
+```cpp
+// Store the player's consent choice in game settings:
+SavePlayerConsent(false);
+
+if (UFramedashSubsystem* Framedash = GetGameInstance()->GetSubsystem<UFramedashSubsystem>())
+{
+    const bool bQueueDeleted = Framedash->ShutdownAndDiscardTelemetry();
+    if (Framedash->IsInitialized())
+    {
+        // Call was refused (for example called off the game thread, or a discard
+        // is already running). The session keeps running; call from the game thread.
+    }
+    else if (!bQueueDeleted)
+    {
+        // The SDK is not running and the stored queue file may remain, so retry
+        // DeleteOfflineQueue:
+        const bool bDeleted = Framedash->DeleteOfflineQueue(ApiKey, EndpointUrl);
+        if (!bDeleted)
+        {
+            // While deletion returns false, keep the consent-withdrawn state
+            // and retry later or at next startup.
+        }
+    }
+}
+```
+
+Both `ShutdownAndDiscardTelemetry()` and `DeleteOfflineQueue()` are
+**Blueprint-callable**.
+
+### What It Does
+
+- Ends the active telemetry session.
+- Discards buffered events and batches still owned by the SDK without sending or
+  saving them; requests already handed to the network may still complete.
+- Deletes the offline queue file for the active endpoint and API key, as well as
+  any legacy unpartitioned queue file written by older SDK versions (which may
+  also contain events from other keys or endpoints).
+- Must be called on the game thread; calls from other threads return `false`
+  and do nothing.
+
+The shutdown at `Deinitialize` is unchanged.
+
+### Return Value and DeleteOfflineQueue
+
+`ShutdownAndDiscardTelemetry()` returns `true` only when the on-disk offline
+queue file is confirmed deleted. It returns `false` if the call is refused (called
+off the game thread, SDK not initialized, or a discard is already running) or if
+queue file deletion could not be confirmed. When refused, an initialized session
+keeps running.
+
+To tell the cases apart, check `IsInitialized()` on the subsystem
+(`BlueprintPure`) after the call: if the subsystem is still initialized, the
+call was refused; otherwise the SDK is not running and the stored queue may
+remain. In that case, call `DeleteOfflineQueue(ApiKey, EndpointUrl)`: while it
+returns `false`, keep the consent-withdrawn state and retry later or at next
+startup.
+
+```cpp
+const bool bDeleted = Framedash->DeleteOfflineQueue(ApiKey, EndpointUrl);
+```
+
+- Game thread only, callable only while the SDK is not initialized (returns
+  `false` if initialized or if a discard is in progress).
+- Both arguments are required. Passing an empty `EndpointUrl` uses the built-in
+  default endpoint (`https://ingest.framedash.dev/v1/events`). This is not
+  necessarily what `InitializeTelemetry` used, as an empty parameter uses
+  project settings. If custom or project-settings values were used, passing an
+  empty `EndpointUrl` targets the default endpoint's file and can return true
+  while the real queue remains. Pass the resolved endpoint URL and API key that
+  the session actually used. Passing an empty `ApiKey` returns `false`.
+
+### Startup While Consent Is Withdrawn
+
+The SDK does not persist consent state across game restarts; your game must store
+the player's consent choice. While consent is withdrawn:
+
+- Keep **Auto Initialize** disabled in **Project Settings > Plugins > Framedash**
+  (`bAutoInitialize=False`).
+- Do not call `InitializeTelemetry()`, as initialization reads and replays the
+  stored offline queue.
+- Call `DeleteOfflineQueue(ApiKey, EndpointUrl)` at startup if an offline queue
+  from an earlier consented session may remain on disk.
+- When the player grants consent again later, calling `InitializeTelemetry()`
+  starts a new session. If consent is granted again before deletion is confirmed,
+  the game must resolve the remaining queue (`DeleteOfflineQueue` returns `true`)
+  before initializing; otherwise initialization may replay events collected
+  before the withdrawal.
+
+### Boundaries and Limitations
+
+- **HTTP queue handoff:** Requests already passed to the engine HTTP module
+  (`ProcessRequest`) may still complete transmission; the SDK attempts to cancel
+  them on a best-effort basis. Requests or fallback tasks left by an earlier
+  session that ended with the normal shutdown (the shutdown at `Deinitialize`)
+  are not cancelled by this call.
+- **Concurrent threads:** Discard does not stop concurrent tracking calls from
+  other threads. Stop your game's worker-thread calls before calling
+  `ShutdownAndDiscardTelemetry()`. Calls made after discard returns record nothing.
+- **Shared queue files:** The offline queue is partitioned per endpoint and API
+  key, not per player. Deleting the queue removes all unsent events for all
+  players recorded in that file.
+- **Empty endpoint partition:** If the session's resolved endpoint URL was empty
+  (empty project setting and no URL passed to `InitializeTelemetry`), its
+  offline queue is stored under the empty-URL partition. Because
+  `DeleteOfflineQueue(Key, "")` checks the built-in default URL instead, such a
+  queue cannot be targeted by `DeleteOfflineQueue`. Calling
+  `ShutdownAndDiscardTelemetry()` on that live session still deletes it.
+- **Cross-process locking:** Cross-process exclusion is supported on Windows only;
+  another running game instance writing to the same file is not stopped. An empty
+  `<queue>.lock` claim file remains on disk after deletion.
+- **Directory enumeration:** Verification relies on the engine's directory
+  listing, which cannot detect an enumeration that stops part-way.
+- **Log handlers and re-entrancy:** Never call `ShutdownAndDiscardTelemetry()`
+  or `DeleteOfflineQueue()` from an engine output device (`FOutputDevice`) or log
+  handler that receives SDK logs. Do not end the game instance or call
+  `Deinitialize` from a log callback during discard.
 
 ## In-Editor Quickstart
 

@@ -150,7 +150,7 @@ bool SslWriteAll(SSL* Ssl, BIO* ReadBio, BIO* WriteBio, FSocket& Socket,
 
 int32 RunTlsPost(SSL* Ssl, BIO* ReadBio, BIO* WriteBio, FSocket& Socket,
 	const std::string& Head, const TArray<uint8>& Payload, double Deadline,
-	const TCHAR*& OutFailStage)
+	const std::atomic<bool>& Discarded, const TCHAR*& OutFailStage)
 {
 	// Handshake. SSL_VERIFY_PEER makes OpenSSL fail the handshake on ANY
 	// chain/expiry/hostname validation error, so reaching the write below
@@ -188,10 +188,22 @@ int32 RunTlsPost(SSL* Ssl, BIO* ReadBio, BIO* WriteBio, FSocket& Socket,
 		}
 	}
 
+	// A stop that lands after a check still lets this post go out; closing that window would need a
+	// lock held across the socket write, so it is accepted.
+	if (Discarded.load(std::memory_order_acquire))
+	{
+		OutFailStage = TEXT("discarded");
+		return 0;
+	}
 	if (!SslWriteAll(Ssl, ReadBio, WriteBio, Socket,
 			reinterpret_cast<const uint8*>(Head.data()), static_cast<int32>(Head.size()), Deadline))
 	{
 		OutFailStage = TEXT("request-write-head");
+		return 0;
+	}
+	if (Discarded.load(std::memory_order_acquire))
+	{
+		OutFailStage = TEXT("discarded");
 		return 0;
 	}
 	if (!SslWriteAll(Ssl, ReadBio, WriteBio, Socket,
@@ -391,13 +403,44 @@ TSharedPtr<const Framedash::FAddressPlan, ESPMode::ThreadSafe> AcquirePlan(
 	}
 }
 
+FTlsClientContext::~FTlsClientContext()
+{
+	if (Context != nullptr)
+	{
+		SSL_CTX_free(Context);
+	}
+}
+
+TSharedPtr<FTlsClientContext, ESPMode::ThreadSafe> CreateTlsClientContext(
+	ISslCertificateManager& CertificateManager)
+{
+	// Module-local OpenSSL context populated with the engine certificate
+	// manager's trust roots -- the same pattern the engine's own libcurl
+	// backend uses (CurlHttp.cpp sslctx_function). Deliberately NOT
+	// ISslManager::CreateSslContext: that helper is compiled out
+	// (#if IS_MONOLITHIC || UE_MERGED_MODULES) and always returns null in
+	// modular (editor) builds, where each module links its own static
+	// OpenSSL. Compression is disabled (CRIME-class hygiene; the payload
+	// is already gzipped anyway); the TLS 1.2 floor is set per-SSL in PostBlocking.
+	SSL_CTX* Context = SSL_CTX_new(TLS_client_method());
+	if (Context == nullptr)
+	{
+		ERR_clear_error();
+		return nullptr;
+	}
+	SSL_CTX_set_options(Context, SSL_OP_NO_COMPRESSION);
+	CertificateManager.AddCertificatesToSslContext(Context);
+	return MakeShared<FTlsClientContext, ESPMode::ThreadSafe>(Context);
+}
+
 int32 PostBlocking(
 	const Framedash::FAddressPlan& Plan,
 	int32 AttemptIndex,
 	const std::string& Head,
 	const TArray<uint8>& Payload,
 	double TimeoutSeconds,
-	ISslCertificateManager& CertificateManager)
+	const FTlsClientContext& TlsContext,
+	const std::atomic<bool>& Discarded)
 {
 	const TCHAR* FailStage = TEXT("");
 
@@ -437,7 +480,6 @@ int32 PostBlocking(
 	}
 
 	int32 StatusCode = 0;
-	SSL_CTX* SslContext = nullptr;
 	SSL* Ssl = nullptr;
 
 	// Single-exit cleanup: everything below breaks out of this one-pass loop
@@ -455,6 +497,11 @@ int32 PostBlocking(
 		}
 		const double Deadline = FPlatformTime::Seconds() + TimeoutSeconds;
 
+		if (Discarded.load(std::memory_order_acquire))
+		{
+			FailStage = TEXT("discarded");
+			break;
+		}
 		// Non-blocking connect: initiate, then wait for writability within
 		// the deadline. FSocket::Connect returns true for an in-progress
 		// non-blocking connect (EWOULDBLOCK/EINPROGRESS are not errors in
@@ -485,24 +532,7 @@ int32 PostBlocking(
 			break;
 		}
 
-		// Module-local OpenSSL context populated with the engine certificate
-		// manager's trust roots -- the same pattern the engine's own libcurl
-		// backend uses (CurlHttp.cpp sslctx_function). Deliberately NOT
-		// ISslManager::CreateSslContext: that helper is compiled out
-		// (#if IS_MONOLITHIC || UE_MERGED_MODULES) and always returns null in
-		// modular (editor) builds, where each module links its own static
-		// OpenSSL. Compression is disabled (CRIME-class hygiene; the payload
-		// is already gzipped anyway); the TLS 1.2 floor is set per-SSL below.
-		SslContext = SSL_CTX_new(TLS_client_method());
-		if (SslContext == nullptr)
-		{
-			FailStage = TEXT("ssl-context");
-			break;
-		}
-		SSL_CTX_set_options(SslContext, SSL_OP_NO_COMPRESSION);
-		CertificateManager.AddCertificatesToSslContext(SslContext);
-
-		Ssl = SSL_new(SslContext);
+		Ssl = SSL_new(TlsContext.Get());
 		if (Ssl == nullptr)
 		{
 			FailStage = TEXT("ssl-new");
@@ -552,17 +582,13 @@ int32 PostBlocking(
 			break;
 		}
 
-		StatusCode = RunTlsPost(Ssl, ReadBio, WriteBio, *Socket, Head, Payload, Deadline, FailStage);
+		StatusCode = RunTlsPost(Ssl, ReadBio, WriteBio, *Socket, Head, Payload, Deadline, Discarded, FailStage);
 	}
 	while (false);
 
 	if (Ssl != nullptr)
 	{
 		SSL_free(Ssl);
-	}
-	if (SslContext != nullptr)
-	{
-		SSL_CTX_free(SslContext);
 	}
 	Socket->Close();
 	Sockets->DestroySocket(Socket);

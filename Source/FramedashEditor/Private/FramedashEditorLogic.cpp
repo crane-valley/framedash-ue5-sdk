@@ -2,6 +2,8 @@
 
 #include "FramedashEditorLogic.h"
 
+#include "FramedashEditorHeatmapLimits.h"
+
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -272,6 +274,37 @@ FCellRect BuildCellRect(
 	Rect.MaxX = FMath::Min(CellMinX + CellSize, Map.WorldMaxX) + WorldOffset.X;
 	Rect.MaxY = FMath::Min(CellMinY + CellSize, Map.WorldMaxY) + WorldOffset.Y;
 	return Rect;
+}
+
+int32 RemoveUnrenderableHeatmapCells(
+	TArray<FHeatmapCell>& Cells,
+	const FMapInfo& Map,
+	double CellSize)
+{
+	const int32 OriginalCount = Cells.Num();
+	const double BaseZ = Map.WorldMinZ.Get(0.0);
+	int32 KeptCount = 0;
+	for (int32 Index = 0; Index < OriginalCount && KeptCount < MaxHeatmapCells; ++Index)
+	{
+		const FHeatmapCell& Cell = Cells[Index];
+		const double* MeasuredZ = Cell.Z.IsSet() ? &Cell.Z.GetValue() : nullptr;
+		if (!IsRenderableHeatmapCell(Cell.X, Cell.Y, MeasuredZ, Cell.Weight))
+		{
+			continue;
+		}
+		const FCellRect Rect = BuildCellRect(Cell, Map, CellSize);
+		if (!IsRenderableHeatmapBox(Rect.MinX, Rect.MinY, Rect.MaxX, Rect.MaxY, Cell.Z.Get(BaseZ)))
+		{
+			continue;
+		}
+		if (KeptCount != Index)
+		{
+			Cells[KeptCount] = Cell;
+		}
+		++KeptCount;
+	}
+	Cells.SetNum(KeptCount);
+	return OriginalCount - KeptCount;
 }
 
 double FindMaxWeight(const TArray<FHeatmapCell>& Cells)

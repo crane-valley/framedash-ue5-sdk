@@ -3,6 +3,7 @@
 #include "FramedashEditorHttpClient.h"
 
 #include "HAL/PlatformMisc.h"
+#include "FramedashEditor.h"
 #include "FramedashEditorEndpointSecurity.h"
 #include "FramedashEditorLogic.h"
 #include "FramedashEditorSettings.h"
@@ -12,8 +13,18 @@
 #include "Interfaces/IHttpResponse.h"
 #include "Misc/EngineVersionComparison.h"
 
+#include <string>
+
 namespace
 {
+	bool bEnvironmentKeyRefusalLogged = false;
+
+	std::string ToUtf8String(const FString& Value)
+	{
+		const FTCHARToUTF8 Utf8(*Value);
+		return std::string(Utf8.Get(), static_cast<std::size_t>(Utf8.Length()));
+	}
+
 	bool IsAllowedDays(int32 Days)
 	{
 		return Days == 1 || Days == 7 || Days == 14 || Days == 30;
@@ -182,13 +193,15 @@ bool FFramedashEditorHttpClient::PrepareRequest(
 		return false;
 	}
 
-	OutBaseUrl = Settings.ApiBaseUrl.TrimStartAndEnd();
-	while (OutBaseUrl.RemoveFromEnd(TEXT("/")))
-	{
-	}
-	OutApiKey = FramedashEditor::ResolveReadApiKey(
-		Settings.ReadApiKey,
-		FPlatformMisc::GetEnvironmentVariable(TEXT("FRAMEDASH_ANALYTICS_API_KEY")));
+	const FramedashEditor::FRequestTarget Target = FramedashEditor::ResolveRequestTarget(
+		ToUtf8String(Settings.ReadApiKey.TrimStartAndEnd()),
+		ToUtf8String(
+			FPlatformMisc::GetEnvironmentVariable(TEXT("FRAMEDASH_ANALYTICS_API_KEY")).TrimStartAndEnd()),
+		ToUtf8String(Settings.ApiBaseUrl.TrimStartAndEnd()),
+		ToUtf8String(
+			FPlatformMisc::GetEnvironmentVariable(TEXT("FRAMEDASH_API_BASE_URL")).TrimStartAndEnd()));
+	OutBaseUrl = FString(UTF8_TO_TCHAR(Target.BaseUrl.c_str()));
+	OutApiKey = FString(UTF8_TO_TCHAR(Target.ApiKey.c_str()));
 	OutProjectId = Settings.ProjectId.TrimStartAndEnd();
 	if (OutBaseUrl.IsEmpty())
 	{
@@ -201,6 +214,16 @@ bool FFramedashEditorHttpClient::PrepareRequest(
 			std::string_view(Utf8Url.Get(), static_cast<std::size_t>(Utf8Url.Length()))))
 	{
 		OutError = TEXT("The API base URL is not secure. Use HTTPS, or HTTP only for canonical localhost.");
+		return false;
+	}
+	if (Target.bEnvironmentKeyRefused)
+	{
+		OutError = TEXT("FRAMEDASH_ANALYTICS_API_KEY is not sent to an API base URL that comes from project settings. Enter the read API key in Editor Preferences, or set FRAMEDASH_API_BASE_URL to the base URL before launching Unreal Editor.");
+		if (!bEnvironmentKeyRefusalLogged)
+		{
+			bEnvironmentKeyRefusalLogged = true;
+			UE_LOG(LogFramedashEditor, Warning, TEXT("%s"), *OutError);
+		}
 		return false;
 	}
 	if (OutApiKey.IsEmpty())
@@ -253,14 +276,15 @@ void FFramedashEditorHttpClient::StartGet(
 				: FString();
 			if (!EffectiveUrl.IsEmpty() && Url != EffectiveUrl)
 			{
-				const FTCHARToUTF8 ConfiguredUtf8(*Url);
-				const FTCHARToUTF8 EffectiveUtf8(*EffectiveUrl);
-				if (FramedashEditor::IsCrossOriginRedirect(
-						std::string_view(ConfiguredUtf8.Get(), static_cast<std::size_t>(ConfiguredUtf8.Length())),
-						std::string_view(EffectiveUtf8.Get(), static_cast<std::size_t>(EffectiveUtf8.Length()))))
+				const FramedashEditor::FRedirectVerdict Verdict = FramedashEditor::EvaluateEffectiveUrl(
+					ToUtf8String(Url), ToUtf8String(EffectiveUrl));
+				if (Verdict.bRefused)
 				{
+					UE_LOG(LogFramedashEditor, Error,
+						TEXT("The Framedash API redirected the heatmap request to %s. The engine HTTP stack repeats X-API-Key to a redirect target, so the analytics read key may have been sent there; rotate it. The response was discarded."),
+						UTF8_TO_TCHAR(Verdict.EffectiveOrigin.c_str()));
 					Callback(false, 0, FString(),
-						TEXT("Framedash request was redirected across origins; the response was rejected because the analytics read key may have been exposed."));
+						TEXT("Framedash request was redirected to another origin; the response was discarded and the analytics read key may have been exposed. Rotate the key (see the Output Log)."));
 					return;
 				}
 			}

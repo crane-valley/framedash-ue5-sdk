@@ -6,7 +6,206 @@ follows [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-07
+
+### Added
+
+- `UFramedashSubsystem::ShutdownAndDiscardTelemetry()` (BlueprintCallable) to
+  shut down telemetry, discard buffered events and batches still owned by the
+  SDK without sending or saving them (requests already handed to the network may
+  still complete), and delete the offline queue file for the active endpoint
+  and API key.
+- `UFramedashSubsystem::DeleteOfflineQueue(const FString& ApiKey, const FString& EndpointUrl)`
+  (BlueprintCallable) to delete the stored offline queue file while the SDK is
+  uninitialized.
+- See [Handling Consent Withdrawal](README.md#handling-consent-withdrawal) in
+  the README for details. The plain shutdown during `Deinitialize` is unchanged.
+
+### Fixed
+
+- With `bTrackDiskIo` enabled, the platform file below the disk-IO wrapper no
+  longer ticks twice per frame (in packaged builds the engine's
+  `PakPrecacherPerFrameKB` CSV stat read 0), and installing the wrapper no
+  longer runs that platform file's set-active initialization a second time
+  (with `-FileHostIP`, a second file-server sync).
+- The editor heatmap overlay is no longer cleared by Build Geometry or BSP
+  edits, which rebuild the current level; it is still cleared when a new map is
+  opened.
+- Reopening the Framedash Heatmap panel now selects the map whose heatmap is
+  still shown in the viewport instead of the first map in the list, and clears
+  the overlay if that map is no longer returned for the project.
+- Buffered telemetry is no longer lost when iOS or Android suspends or kills a
+  backgrounded app. With the offline queue enabled, entering the background
+  now writes buffered events not yet in the offline queue, plus any batch still
+  in flight, to the queue and waits for the write before returning. On iOS only
+  will-deactivate is used because will-enter-background can be broadcast only
+  after resume when `bSupportsBackgroundAudio` is enabled; on Android both
+  will-deactivate and will-enter-background stay bound. When the queue file held
+  only the in-memory persisted prefix, newly written events stay in the event
+  buffer as an extension of that prefix so the first flush after resume
+  delivers them and removes them from the file in-process, without reloading
+  from disk; if the file also holds events not in memory (such as a failed-send
+  tail or an in-flight batch), persisted events leave memory and are delivered
+  on the next launch. Once a batch that was in flight is written to the queue,
+  its send stops: a retry waiting to run, the rest of a split batch and the
+  direct-socket fallback no longer post it after the app resumes, and a request
+  still under way is cancelled, so the batch is delivered on the next launch
+  only. It arrives twice only if the server had already accepted the request
+  before the app went to the background. If the write fails, the events stay in
+  memory and an in-flight batch keeps sending. With the offline queue disabled
+  the SDK starts a best-effort flush instead.
+- Shutting down while a batch was being sent no longer lets the request, or a
+  direct-socket fallback that has not yet written its request, deliver a batch
+  that shutdown has just written to the offline queue and that the next launch
+  then sends again. A batch in flight at shutdown is now written to the queue
+  whole or not at all, as on entering the background; when the queue accepted
+  it, its send is cancelled, and when the queue refused it, the request is left
+  to finish.
+- A send that had failed and was waiting for its retry timer no longer runs
+  after `ShutdownTelemetry`. Previously, `ShutdownTelemetry` wrote every batch
+  still in flight to the offline queue, but a waiting retry stayed scheduled,
+  posted the batch when its timer fired, and caused the next launch to send the
+  same batch again from the offline queue as a duplicate. Initializing the SDK
+  again after shutdown sends normally.
+- An asynchronous `Flush()` (including the automatic periodic flush) now sends
+  at most 1,000 events at a time; the remaining events stay in the buffer for
+  the next flush. Previously, an asynchronous flush could send the entire event
+  buffer (up to 1,100 events) as one batch. An in-flight batch is written to
+  the offline queue whole or not at all when the app enters the background or
+  shuts down, and the offline queue holds at most 1,000 events, so a larger
+  batch could not be saved.
+- Acknowledging delivered offline-queue events could delete events that had
+  never been sent, because acknowledgements remove the oldest events from the
+  file. The queue file's head now changes only through acknowledgements: the cap
+  never trims the head, and when an append would exceed the 1,000-event cap,
+  events the full queue refuses return to the event buffer and are sent by later
+  flushes, lost only if the process ends before delivery. A batch that was
+  already sent is written whole or not at all. After any condition
+  that could misalign an acknowledgement (a failed queue write, a queue file
+  that could not be read, or a batch of restored events that was not fully
+  delivered), acknowledgements stop for the rest of the session; the affected
+  events stay in the file and may be delivered again on the next launch. A
+  queue file that cannot be read at startup is kept untouched for the next
+  launch and not written during that session.
+- When writing events to the offline queue fails after a send exhausts its
+  retries, the events now return to the in-memory buffer instead of only being
+  logged, and `FlushBlocking` reports `false` while such events, or an append
+  still being written, are outstanding.
+- Acknowledging delivered offline-queue events no longer reads and rewrites the
+  queue file on the game thread. All queue-file writes (acknowledgements,
+  failed-send appends, background and shutdown persistence) now run one at a
+  time, in the order they were issued, on a background worker; shutdown and
+  backgrounding wait for them to finish.
+- When one half of a split batch exhausted its retries and the app shut down
+  while the other half was still retrying, the failed half was written to the
+  offline queue twice and delivered twice on the next run. Each event is now
+  persisted at most once.
+- A crash while the offline queue file was being rewritten could lose the whole
+  queue: the rewrite deletes the existing file before renaming the new one into
+  place, and the new temporary file was never picked up. The rewrite is now
+  crash-safe through recovery. A temporary file is kept when its rename fails
+  after the delete, and the rewrite no longer waits on the engine's retry
+  sleeps. If the queue file is missing at startup but temporary files
+  from an interrupted write (`offline-queue-<hash>.json.<pid>-<n>.tmp`) are
+  present, the newest one that parses is adopted as the queue and the other
+  temporary files are deleted; leftover temporary files beside an existing
+  queue file are deleted. A temporary file that cannot be read is kept and the
+  session stops writing the queue, as with an unreadable queue file. Emptying
+  the queue also deletes leftover temporary files, so an old one is not adopted
+  later to resend acknowledged events.
+- After a non-empty restore from the offline queue at initialization, the SDK
+  now flushes. Previously, restored events waited for the 30-second interval
+  flush when fewer than the count trigger were restored.
+- On Android and iOS, events kept in memory when the app enters the background
+  are now sent as soon as the app returns to the foreground. Previously, they
+  waited for the next interval flush (up to 30 s after resume).
+- On Android, the warning "Could not persist N event(s) on entering background;
+  they stay in memory." is now logged once per backgrounding (logged again only
+  if the count changes). Previously it was logged twice per backgrounding
+  because Android runs the background handler for both will-deactivate and
+  will-enter-background.
+
+### Changed
+
+- `perf_heartbeat` no longer measures the frame that crosses the 10-second
+  heartbeat boundary. That frame now only arms the sample, and the next frame
+  that does not itself cross the boundary is measured. Previously a frame's
+  chance of being sampled grew with its duration, which skewed heartbeat
+  `frame_time_ms` percentiles toward long frames, and any gap of 10 seconds or
+  more (resume from background, a debugger break, a long load) was reported as a
+  10000 ms frame. Heartbeats still fire about every 10 seconds; the wire format
+  is unchanged.
+- The offline queue file is now partitioned by endpoint URL and API key:
+  `Saved/Framedash/offline-queue-<hash>.json`, where `<hash>` is the same FNV-1a
+  hash the Unity SDK uses. Events queued against a staging endpoint or before a
+  key rotation are no longer sent to the newly configured project, and
+  GameInstances configured for different projects no longer share one file.
+  Within one process only one instance writes a given queue file: a second
+  GameInstance with the same endpoint and key (for example a PIE client) runs
+  without offline persistence and logs a warning. Separate processes are kept
+  apart only on Windows; two processes of the same game running at the same
+  time and sharing one Saved directory (for example packaged Mac or Linux
+  builds) are not protected.
+  Migration: an existing `offline-queue.json` from an earlier version cannot be
+  attributed to a configuration. If the first endpoint and key initialized
+  after the upgrade has no queue file yet, the legacy file is renamed to that
+  configuration's queue file. If that configuration already has a queue file,
+  the legacy file is not merged: it is left in place untouched and a warning is
+  logged.
+
+### Security
+
+- The editor heatmap no longer sends an `analytics:read` key taken from the
+  `FRAMEDASH_ANALYTICS_API_KEY` environment variable to whatever API base URL
+  the project settings name. Those settings live in a per-project file that
+  anyone who can change the project can change, and the heatmap restores its
+  data without a click, so opening a project could send the environment key to
+  a host named by that file. The environment key is now sent only to the
+  default origin (`https://app.framedash.dev`) or to a base URL that itself
+  comes from the new `FRAMEDASH_API_BASE_URL` environment variable, which
+  overrides the API base URL setting when set. A key typed into the heatmap
+  settings is sent to the configured base URL as before. Origins are compared
+  on scheme, host and port.
+- The editor sends the environment key only in requests addressed to the
+  default origin or to the `FRAMEDASH_API_BASE_URL` origin. The Unity and Godot
+  editors refuse redirects. On Unreal the engine HTTP stack follows redirects
+  and cannot be told not to, so a redirect issued by that origin can send the
+  key to another origin before the editor can react. The editor detects this
+  after the request completes (on UE 5.4 and later, where the engine reports
+  the final URL), discards the response without parsing or showing it, shows a
+  status message and logs an error naming the origin the key may have reached,
+  so it can be rotated. This is the same behaviour as event delivery. A
+  redirect within the same origin is followed as before. On UE 5.3 the engine
+  does not report the final URL, so the check is not available there, as for
+  event delivery.
+- The Read API Key field in Editor Preferences is now masked.
+- The editor heatmap draws at most 10,000 cells, the same cap as the Unity and
+  Godot editors. It drops a cell whose coordinates or weight are not finite,
+  whose coordinates lie outside +/-1e9 world units, or whose box is pushed
+  outside that range by the map bounds. Previously a response with huge
+  coordinates produced non-finite vertices and viewport framing bounds. The
+  status line says how many cells were dropped.
+- The offline queue file is checked before it is restored. A file larger than
+  the largest queue the SDK can write (1,000 events at the per-field caps) is
+  discarded like a corrupt file instead of being read into memory at startup,
+  at most 1,000 events are restored, and restored events get the same field
+  clamps as newly tracked events (string lengths, attribute and metric counts,
+  position, timings, memory). Queue files written by earlier versions are still
+  read.
+- The direct-socket fallback no longer uses the SSL module's certificate
+  manager from a background task. The trust roots are copied into a TLS context
+  on the game thread the first time the fallback is needed, so a fallback task
+  that is still waiting on DNS or a connect while the engine exits cannot touch
+  the certificate manager after the SSL module has shut down.
+- Release packaging rejects untracked build inputs, strips unlisted files and debug symbols,
+  and checks the final ZIP. Fab handoff verifies that artifacts came from the UE5 release
+  workflow at the tagged commit.
+
 ## [0.1.15] - 2026-11-14
+
+Stable maintenance release based on the exact monorepo source tag
+`sdk-ue5-v0.1.15`, backported from `sdk-ue5-v0.1.14`. The runtime changes
+released in 0.1.16 are excluded and retain their separate device-validation gate.
 
 ### Fixed
 

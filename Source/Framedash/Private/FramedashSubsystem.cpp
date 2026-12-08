@@ -16,8 +16,12 @@
 #include "FramedashIoStats.h"
 #include "FramedashIoTrackingPlatformFile.h"
 #include "FramedashMapLoadTimer.h"
+#include "FramedashHeartbeatSampler.h"
+#include "FramedashInFlightClaims.h"
+#include "FramedashSerialOpQueue.h"
 
 #include "Async/Async.h"
+#include "Misc/CoreDelegates.h"
 #include "Misc/EngineVersion.h"
 #include "HAL/PlatformTime.h"
 #include "HAL/PlatformMisc.h"
@@ -35,6 +39,21 @@ UFramedashSubsystem::UFramedashSubsystem()
 void UFramedashSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
+
+	// iOS waits for will-deactivate, which always precedes backgrounding, but queues
+	// will-enter-background as an async task the game thread can first run after resume (for
+	// example when the game thread is blocked on the render suspend with background audio on),
+	// which would move post-resume events to disk. Android broadcasts both on the game thread.
+	WillDeactivateHandle = FCoreDelegates::ApplicationWillDeactivateDelegate.AddUObject(
+		this, &UFramedashSubsystem::HandleApplicationWillEnterBackground);
+#if !PLATFORM_IOS
+	WillEnterBackgroundHandle = FCoreDelegates::ApplicationWillEnterBackgroundDelegate.AddUObject(
+		this, &UFramedashSubsystem::HandleApplicationWillEnterBackground);
+#endif
+	// Paired with will-deactivate, the only persist point on iOS; Android broadcasts it right after
+	// has-entered-foreground.
+	HasReactivatedHandle = FCoreDelegates::ApplicationHasReactivatedDelegate.AddUObject(
+		this, &UFramedashSubsystem::HandleApplicationHasReactivated);
 
 	const UFramedashSettings* Settings = GetDefault<UFramedashSettings>();
 
@@ -66,6 +85,13 @@ void UFramedashSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UFramedashSubsystem::Deinitialize()
 {
+	FCoreDelegates::ApplicationWillDeactivateDelegate.Remove(WillDeactivateHandle);
+	FCoreDelegates::ApplicationWillEnterBackgroundDelegate.Remove(WillEnterBackgroundHandle);
+	FCoreDelegates::ApplicationHasReactivatedDelegate.Remove(HasReactivatedHandle);
+	WillDeactivateHandle.Reset();
+	WillEnterBackgroundHandle.Reset();
+	HasReactivatedHandle.Reset();
+
 	// Balance this subsystem's Install() with exactly one Disable(). Enablement is
 	// reference-counted, so metering only actually stops once the LAST subsystem
 	// that wanted it shuts down -- a still-running GameInstance keeps it on. The
@@ -84,6 +110,11 @@ void UFramedashSubsystem::Deinitialize()
 
 void UFramedashSubsystem::InitializeTelemetry(const FString& ApiKey, const FString& EndpointUrl, const FString& BuildId, const FString& PlayerId)
 {
+	// No warning: a log handler that calls in during the discard would be re-entered by it.
+	if (bDiscardInProgress)
+	{
+		return;
+	}
 	if (bInitialized)
 	{
 		UE_LOG(LogFramedash, Warning, TEXT("SDK already initialized. Ignoring duplicate call."));
@@ -195,9 +226,13 @@ void UFramedashSubsystem::InitializeInternal(const FString& ApiKey, const FStrin
 	LastTickSeconds = FPlatformTime::Seconds();
 	TimeSinceLastFlush = 0.0f;
 	TimeSinceLastHeartbeat = 0.0f;
+	bHeartbeatSampleArmed = false;
 	EstimatedPayloadBytes = 0;
 	bWarnedEmptyPlayerId = false;
 	RejectedDurablePrefixEventCount = 0;
+	BackgroundUnsavedReported = 0;
+	bBackgroundedSinceReactivation = false;
+	bReactivationFlushPending = false;
 	// Reset the single-flight flush guard too. The transport is recreated below, so
 	// a prior in-flight flush's OnClosed is dropped by its now-stale AliveFlag and
 	// would never clear this flag; left stuck true it would silently halt every
@@ -267,17 +302,43 @@ void UFramedashSubsystem::InitializeInternal(const FString& ApiKey, const FStrin
 		IoBaselineTimeMs = IoNow.ReadTimeMs;
 		IoBaselineOps = IoNow.ReadOps;
 	}
-	if (!bOfflineQueueEnabled)
+	PersistenceQueue = std::make_shared<Framedash::FSerialOpQueue>(
+		[](std::function<void()> Work)
+		{
+			Async(EAsyncExecution::ThreadPool, MoveTemp(Work));
+		});
+	ReturnedEvents = MakeShared<FFramedashReturnedEvents, ESPMode::ThreadSafe>();
+	PersistenceProvider.Reset();
+	if (bOfflineQueueEnabled)
+	{
+		TSharedRef<FFilePersistence, ESPMode::ThreadSafe> FilePersistence =
+			MakeShared<FFilePersistence, ESPMode::ThreadSafe>(
+				FFilePersistence::QueueFilePathFor(CachedEndpointUrl, CachedApiKey));
+		// Positional acknowledgements assume one writer per queue file, so a second instance on
+		// the same endpoint and key (a PIE client) runs without the queue.
+		if (FilePersistence->AcquireWriterLock())
+		{
+			FilePersistence->AdoptLegacyQueue(FFilePersistence::LegacyQueueFilePath());
+			PersistenceProvider = FilePersistence;
+		}
+		else
+		{
+			bOfflineQueueEnabled = false;
+			UE_LOG(LogFramedash, Warning,
+				TEXT("The offline queue for this endpoint and API key is in use by another instance; running without offline persistence."));
+		}
+	}
+	if (!PersistenceProvider.IsValid())
 	{
 		PersistenceProvider = MakeShared<FNullPersistence, ESPMode::ThreadSafe>();
 	}
-	else
-	{
-		PersistenceProvider = MakeShared<FFilePersistence, ESPMode::ThreadSafe>();
-	}
 	PendingPersistedEventsToAck = 0;
 
-	TArray<FFramedashEvent> RestoredEvents = PersistenceProvider->Load();
+	TArray<FFramedashEvent> RestoredEvents;
+	if (!PersistenceProvider->TryLoad(RestoredEvents))
+	{
+		UE_LOG(LogFramedash, Warning, TEXT("The offline queue could not be read; it is kept for the next run and not written this session."));
+	}
 	if (RestoredEvents.Num() > 0)
 	{
 		for (auto&& RestoredEvent : RestoredEvents)
@@ -298,6 +359,14 @@ void UFramedashSubsystem::InitializeInternal(const FString& ApiKey, const FStrin
 	// Source=Automated bypasses sampling to guarantee delivery.
 	Track(TEXT("session_start"), TEXT(""), FVector::ZeroVector, EFramedashTelemetrySource::Automated);
 
+	// A restore below the count trigger would otherwise wait for the interval flush. Flush is
+	// single-flight and sends only the restored prefix, so a restore large enough to have flushed
+	// from Track above is not sent twice.
+	if (RestoredEvents.Num() > 0)
+	{
+		Flush();
+	}
+
 #if UE_BUILD_DEBUG || UE_BUILD_DEVELOPMENT
 	UE_LOG(LogFramedash, Log, TEXT("  Endpoint: %s"), *CachedEndpointUrl);
 	UE_LOG(LogFramedash, Log, TEXT("  Platform: %s | Engine: %s | SamplingRate: %.2f"),
@@ -309,41 +378,76 @@ void UFramedashSubsystem::ShutdownTelemetry()
 {
 	if (!bInitialized) return;
 
-	const int32 DroppedCount = EventBuffer.IsValid() ? EventBuffer->Count() : 0;
-	if (DroppedCount > 0)
+	WaitForPersistence();
+	SubmitRewriteIfDiverged();
+	// A batch that was or may have been sent is saved whole or not at all (ADR 0025): a saved part
+	// would be resent next launch under a different deduplication token.
+	TArray<TArray<FFramedashEvent>> InFlightWaves;
+	int32 InFlightEventCount = 0;
 	{
-		TArray<FFramedashEvent> Events = EventBuffer->DequeueAll();
-		if (!bOfflineQueueEnabled)
+		FScopeLock Lock(&InFlightCriticalSection);
+		InFlightBatches.KeySort(TLess<uint64>());
+		for (auto&& Pair : InFlightBatches)
 		{
-			UE_LOG(LogFramedash, Warning, TEXT("Shutdown: offline queue disabled, dropping %d buffered event(s)."), DroppedCount);
-		}
-		else
-		{
-			// Restored events remain at the head of the durable queue until delivery is
-			// acknowledged. Re-appending that prefix would duplicate it on every offline restart.
-			const int32 AlreadyPersistedCount =
-				FMath::Min(PendingPersistedEventsToAck, Events.Num());
-			if (AlreadyPersistedCount > 0)
+			FInFlightBatch& Batch = Pair.Value;
+			TArray<FFramedashEvent> Wave;
+			Framedash::ClaimRemaining(Batch.Claimed, Batch.Events.Num(), [&Wave, &Batch](int32 FreshIndex)
 			{
-				Events.RemoveAt(0, AlreadyPersistedCount, FRAMEDASH_ALLOW_SHRINKING_NO);
-				UE_LOG(LogFramedash, Verbose,
-					TEXT("Shutdown: %d restored event(s) already durable, not re-appending."),
-					AlreadyPersistedCount);
-			}
-			const int32 FreshEventCount = Events.Num();
-			if (FreshEventCount > 0 && PersistenceProvider.IsValid() && PersistenceProvider->Append(Events))
+				Wave.Add(MoveTemp(Batch.Events[FreshIndex]));
+			});
+			if (Wave.Num() > 0)
 			{
-				UE_LOG(LogFramedash, Log, TEXT("Shutdown: persisted %d buffered event(s) for next run."), FreshEventCount);
-			}
-			else if (FreshEventCount > 0)
-			{
-				UE_LOG(LogFramedash, Warning, TEXT("Shutdown: %d buffered event(s) could not be persisted."), FreshEventCount);
+				InFlightEventCount += Wave.Num();
+				InFlightWaves.Add(MoveTemp(Wave));
 			}
 		}
 	}
-	PersistInFlightBatches();
-	WaitForFailurePersistenceTasks();
+	TArray<FFramedashEvent> Unpersisted = TakeUnpersistedEvents();
+	Unpersisted.Append(TakeReturnedEvents());
+	int32 RefusedInFlightCount = 0;
+	if (!bOfflineQueueEnabled)
+	{
+		if (InFlightEventCount + Unpersisted.Num() > 0)
+		{
+			UE_LOG(LogFramedash, Warning, TEXT("Shutdown: offline queue disabled, dropping %d unsent event(s)."),
+				InFlightEventCount + Unpersisted.Num());
+		}
+	}
+	else
+	{
+		for (const auto& Wave : InFlightWaves)
+		{
+			FFramedashAppendOutcome Outcome;
+			if (!AppendAndWait(Wave, true, Outcome) || Outcome.Accepted < Wave.Num())
+			{
+				RefusedInFlightCount += Wave.Num();
+			}
+		}
+		SubmitAppend(MoveTemp(Unpersisted), false, TEXT("at shutdown for next run"));
+	}
+	WaitForPersistence();
+	int32 UnsavedEventCount = RefusedInFlightCount;
+	if (ReturnedEvents.IsValid())
+	{
+		FScopeLock Lock(&ReturnedEvents->CriticalSection);
+		UnsavedEventCount += ReturnedEvents->Events.Num();
+		ReturnedEvents->Events.Reset();
+	}
+	if (UnsavedEventCount > 0)
+	{
+		UE_LOG(LogFramedash, Warning, TEXT("Shutdown: %d event(s) could not be persisted."), UnsavedEventCount);
+	}
 
+	// Shutdown already persisted every in-flight batch; a ticker retry from a surviving
+	// transport would still POST it and duplicate it on the next launch. Destruction does not
+	// end a request or direct-socket post already under way (the engine lets requests finish at
+	// exit), so those are stopped too unless the queue refused a batch they carry.
+	if (Transport.IsValid() && Framedash::ShutdownQueueOwnsInFlight(bOfflineQueueEnabled, RefusedInFlightCount))
+	{
+		Transport->StopSending();
+	}
+	Transport.Reset();
+	bReactivationFlushPending = false;
 	bInitialized = false;
 	UE_LOG(LogFramedash, Log, TEXT("Framedash SDK shut down."));
 }
@@ -356,6 +460,8 @@ void UFramedashSubsystem::DestroyComponents()
 	SessionManager.Reset();
 	Transport.Reset();
 	EventBuffer.Reset();
+	WaitForPersistence();
+	PersistenceQueue.reset();
 	PersistenceProvider.Reset();
 	MapLoadTimer.Reset();
 }
@@ -496,6 +602,7 @@ void UFramedashSubsystem::Tick(float  )
 		Transport->DrainPendingDispatches();
 		Transport->DrainCompletedRequests();
 	}
+	ReclaimReturnedEvents();
 
 	// Drive the flush/heartbeat cadence from REAL wall-clock time, not the
 	// engine-scaled DeltaTime argument: DeltaTime is 0 while paused (we tick
@@ -511,7 +618,6 @@ void UFramedashSubsystem::Tick(float  )
 	LastTickSeconds = NowSeconds;
 
 	TimeSinceLastFlush += RealDelta;
-	TimeSinceLastHeartbeat += RealDelta;
 
 	// Refresh the cached camera rotation on the game thread so each tracked event
 	// (including the heartbeat below) stamps a fresh snapshot.
@@ -520,9 +626,9 @@ void UFramedashSubsystem::Tick(float  )
 		UpdateCachedCameraRotation();
 	}
 
-	if (TimeSinceLastHeartbeat >= FramedashConstants::HeartbeatIntervalSeconds)
+	if (Framedash::AdvanceHeartbeatSampler(TimeSinceLastHeartbeat, bHeartbeatSampleArmed,
+		RealDelta, FramedashConstants::HeartbeatIntervalSeconds))
 	{
-		TimeSinceLastHeartbeat = 0.0f;
 		EmitPerformanceHeartbeat();
 	}
 
@@ -548,6 +654,19 @@ int32 UFramedashSubsystem::GetAppliedTransportCompletionCountForTesting() const
 	return Transport.IsValid()
 		? Transport->GetAppliedCompletionCountForTesting()
 		: 0;
+}
+
+bool UFramedashSubsystem::HasSessionComponentsForTesting() const
+{
+	return EventBuffer.IsValid() || Transport.IsValid() || SessionManager.IsValid()
+		|| PerformanceCollector.IsValid() || SamplingPolicy.IsValid() || FlushPolicy.IsValid()
+		|| MapLoadTimer.IsValid() || PersistenceProvider.IsValid() || PersistenceQueue != nullptr;
+}
+
+bool UFramedashSubsystem::HasCachedCameraForTesting() const
+{
+	FScopeLock Lock(&CameraRotationCS);
+	return bHasCachedCamera;
 }
 #endif
 

@@ -63,6 +63,10 @@ namespace FramedashEditor
 		const FMapInfo& Map,
 		double CellSize,
 		const FVector2D& WorldOffset = FVector2D::ZeroVector);
+	int32 RemoveUnrenderableHeatmapCells(
+		TArray<FHeatmapCell>& Cells,
+		const FMapInfo& Map,
+		double CellSize);
 	double FindMaxWeight(const TArray<FHeatmapCell>& Cells);
 	double NormalizeWeight(double Weight, double MaxWeight);
 	TStaticArray<FVector, 8> BuildVoxelCorners(

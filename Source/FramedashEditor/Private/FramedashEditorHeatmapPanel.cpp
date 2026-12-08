@@ -5,6 +5,7 @@
 #include "FramedashEditorHeatmapOverlay.h"
 #include "FramedashEditorHeatmapLayout.h"
 #include "FramedashEditorHttpClient.h"
+#include "FramedashEditorMapSelection.h"
 #include "FramedashEditorSettings.h"
 
 #include "Widgets/Input/SButton.h"
@@ -333,13 +334,28 @@ void SFramedashEditorHeatmapPanel::HandleMapsResponse(
 	{
 		MapComboBox->RefreshOptions();
 	}
+	const FString DisplayedMapId = Overlay.IsValid()
+		? Overlay->GetActiveMapId()
+		: FString();
+	const FramedashEditor::FMapSelection Selection = FramedashEditor::ResolveMapSelection(
+		MapOptions.Num(),
+		!DisplayedMapId.IsEmpty(),
+		[this, &DisplayedMapId](int32 Index)
+		{
+			return MapOptions[Index].IsValid() &&
+				MapOptions[Index]->MapId.Equals(DisplayedMapId, ESearchCase::CaseSensitive);
+		});
+	if (Selection.bClearOverlay && Overlay.IsValid())
+	{
+		Overlay->ClearData();
+	}
 	if (MapOptions.IsEmpty())
 	{
 		StatusText = LOCTEXT("NoMaps", "No maps were returned for this project.");
 		return;
 	}
 
-	SelectedMap = MapOptions[0];
+	SelectedMap = MapOptions[Selection.Index];
 	if (MapComboBox.IsValid())
 	{
 		MapComboBox->SetSelectedItem(SelectedMap);
@@ -374,6 +390,8 @@ void SFramedashEditorHeatmapPanel::HandleHeatmapResponse(
 		return;
 	}
 
+	const int32 DroppedCellCount =
+		FramedashEditor::RemoveUnrenderableHeatmapCells(Cells, Map, CellSize);
 	const int32 CellCount = Cells.Num();
 	if (Overlay.IsValid())
 	{
@@ -398,6 +416,15 @@ void SFramedashEditorHeatmapPanel::HandleHeatmapResponse(
 				"CellsLoaded",
 				"Loaded {0} heatmap cell(s). Use Show > Framedash Heatmap in a level viewport."),
 			FText::AsNumber(CellCount));
+	}
+	if (DroppedCellCount > 0)
+	{
+		StatusText = FText::Format(
+			LOCTEXT(
+				"CellsDropped",
+				"{0} Dropped {1} cell(s) with invalid values or bounds, or over the 10,000-cell limit."),
+			StatusText,
+			FText::AsNumber(DroppedCellCount));
 	}
 }
 

@@ -30,6 +30,9 @@ FetchContent_MakeAvailable(googletest)
 set(PLUGIN_PRIVATE_DIR
 	${CMAKE_CURRENT_SOURCE_DIR}/../Source/Framedash/Private
 )
+set(PLUGIN_EDITOR_PRIVATE_DIR
+	${CMAKE_CURRENT_SOURCE_DIR}/../Source/FramedashEditor/Private
+)
 set(PLUGIN_PROTO_DIR ${PLUGIN_PRIVATE_DIR}/Proto)
 set(PLUGIN_NANOPB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../Source/ThirdParty/nanopb)
 
@@ -40,15 +43,29 @@ add_executable(framedash_ue5_tests
 	AddressPlannerTests.cpp
 	BatchPolicyTests.cpp
 	CameraMathTests.cpp
+	EditorHeatmapLimitsTests.cpp
+	EditorMapSelectionTests.cpp
+	EditorRedirectVerdictTests.cpp
+	EditorRequestTargetTests.cpp
 	EndpointSecurityTests.cpp
 	FramedashFieldClampsTests.cpp
 	FramedashIoStatsTests.cpp
 	FramedashMapLoadTimerTests.cpp
 	FramedashMemorySampleTests.cpp
 	FlushPolicyTests.cpp
+	HeartbeatSamplerTests.cpp
+	InFlightClaimsTests.cpp
+	OfflineQueueLimitsTests.cpp
+	OfflineQueueStateTests.cpp
+	PartitionClaimsTests.cpp
 	ProtobufSerializerTests.cpp
+	QueueDirectoryScanTests.cpp
+	QueuePartitionTests.cpp
 	RawHttpTests.cpp
 	RetryPolicyTests.cpp
+	SendStopTests.cpp
+	SerialOpQueueTests.cpp
+	TempRecoveryTests.cpp
 	UuidTests.cpp
 	${PLUGIN_PRIVATE_DIR}/FramedashAddressPlanner.cpp
 	${PLUGIN_PRIVATE_DIR}/FramedashBatchPolicy.cpp
@@ -57,7 +74,9 @@ add_executable(framedash_ue5_tests
 	${PLUGIN_PRIVATE_DIR}/FramedashFlushPolicy.cpp
 	${PLUGIN_PRIVATE_DIR}/FramedashProtobufSerializer.cpp
 	${PLUGIN_PRIVATE_DIR}/FramedashRetryPolicy.cpp
+	${PLUGIN_PRIVATE_DIR}/FramedashSerialOpQueue.cpp
 	${PLUGIN_PRIVATE_DIR}/FramedashUuid.cpp
+	${PLUGIN_EDITOR_PRIVATE_DIR}/FramedashEditorEndpointSecurity.cpp
 	${PLUGIN_PROTO_DIR}/telemetry.pb.c
 	${PLUGIN_NANOPB_DIR}/pb_common.c
 	${PLUGIN_NANOPB_DIR}/pb_decode.c
@@ -66,6 +85,7 @@ add_executable(framedash_ue5_tests
 
 target_include_directories(framedash_ue5_tests PRIVATE
 	${PLUGIN_PRIVATE_DIR}
+	${PLUGIN_EDITOR_PRIVATE_DIR}
 	${PLUGIN_PROTO_DIR}
 	${PLUGIN_NANOPB_DIR}
 )

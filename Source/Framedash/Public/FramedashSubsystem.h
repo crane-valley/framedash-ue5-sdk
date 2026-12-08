@@ -8,6 +8,7 @@
 #include "Tickable.h"
 #include "Templates/PimplPtr.h"
 #include "FramedashTypes.h"
+#include <memory>
 #include "FramedashSubsystem.generated.h"
 
 class FFramedashEventBuffer;
@@ -16,8 +17,11 @@ class FFramedashSessionManager;
 class FFramedashPerformanceCollector;
 class FFramedashSamplingPolicy;
 class IPersistenceProvider;
+struct FFramedashAppendOutcome;
+struct FFramedashReturnedEvents;
 namespace Framedash { class FFlushPolicy; }
 namespace Framedash { class FMapLoadTimer; }
+namespace Framedash { class FSerialOpQueue; }
 
 /**
  * Main API for the Framedash Telemetry SDK.
@@ -222,7 +226,17 @@ public:
 	// from a timeout whose pump never observed the pre-existing async request.
 	int32 GetRegisteredTransportCompletionCountForTesting() const;
 	int32 GetAppliedTransportCompletionCountForTesting() const;
+	bool HasSessionComponentsForTesting() const;
+	bool HasCachedCameraForTesting() const;
 #endif
+
+	UFUNCTION(BlueprintCallable, Category="Framedash",
+		meta=(ToolTip="Game thread only. Shuts the SDK down without sending or saving unsent events and deletes the offline queue of the current endpoint and API key. Returns false when refused (off the game thread, not initialized) or when the stored queue could not be confirmed deleted; retry with DeleteOfflineQueue."))
+	bool ShutdownAndDiscardTelemetry();
+
+	UFUNCTION(BlueprintCallable, Category="Framedash",
+		meta=(ToolTip="Game thread only, while the SDK is not initialized. Deletes the offline queue stored for this API key and endpoint. Pass the endpoint URL and API key the session actually used (the resolved values, including any taken from project settings); an empty endpoint means the SDK's built-in default URL, not the project setting. Returns true only when the queue is confirmed deleted."))
+	bool DeleteOfflineQueue(const FString& ApiKey, const FString& EndpointUrl);
 
 	/** Get the current session ID. */
 	UFUNCTION(BlueprintPure, Category="Framedash")
@@ -232,14 +246,23 @@ private:
 	void InitializeInternal(const FString& ApiKey, const FString& EndpointUrl, const FString& BuildId, const FString& PlayerId, float SamplingRate);
 	void ShutdownTelemetry();
 	void DestroyComponents();
-	uint64 TrackInFlightBatch(const TArray<FFramedashEvent>& Events, int32& OutPersistedEventCount);
+	uint64 TrackInFlightBatch(const TArray<FFramedashEvent>& Events);
 	void CloseInFlightBatch(uint64 BatchId, int32 DeliveredLeadingEventCount);
-	void PersistInFlightBatches();
-	// BatchId gates the queue-off re-enqueue so only a currently tracked request can put its
-	// transiently failed events back in memory. Shutdown or an earlier close removes that
-	// ownership and makes a stale callback inert.
-	void PersistFailedEvents(TArray<FFramedashEvent>&& Events, uint64 BatchId);
-	void WaitForFailurePersistenceTasks();
+	// BatchId gates persistence so only a currently tracked request can hand its transiently
+	// failed events on. Shutdown or an earlier close removes that ownership and makes a stale
+	// callback inert.
+	void PersistFailedEvents(TArray<FFramedashEvent>&& FailedEvents, uint64 BatchId, int32 FailedEventOffset);
+	TArray<FFramedashEvent> TakeUnpersistedEvents();
+	bool AppendAndWait(const TArray<FFramedashEvent>& Events, bool bWholeOnly, FFramedashAppendOutcome& OutOutcome);
+	void SubmitAppend(TArray<FFramedashEvent>&& Events, bool bWholeOnly, const TCHAR* Context);
+	void WaitForPersistence();
+	void HandleApplicationWillEnterBackground();
+	void HandleApplicationHasReactivated();
+	bool HasUnsettledPersistence();
+	void SubmitRewriteIfDiverged();
+	void ReclaimReturnedEvents();
+	TArray<FFramedashEvent> TakeReturnedEvents();
+	void ReturnToBuffer(TArray<FFramedashEvent>&& Events);
 
 	/**
 	 * One iteration of the FlushBlocking pump: run Framedash-owned dispatches produced by
@@ -290,15 +313,24 @@ private:
 	TPimplPtr<Framedash::FMapLoadTimer> MapLoadTimer;
 	FString PendingMapLoadName;
 	TSharedPtr<IPersistenceProvider, ESPMode::ThreadSafe> PersistenceProvider;
+	std::shared_ptr<Framedash::FSerialOpQueue> PersistenceQueue;
+	TSharedPtr<FFramedashReturnedEvents, ESPMode::ThreadSafe> ReturnedEvents;
 	struct FInFlightBatch
 	{
 		TArray<FFramedashEvent> Events;
+		TArray<bool> Claimed;
 		int32 PersistedEventCount = 0;
 	};
 	TMap<uint64, FInFlightBatch> InFlightBatches;
 	FCriticalSection InFlightCriticalSection;
-	TArray<TFuture<void>> FailurePersistenceTasks;
-	FCriticalSection FailurePersistenceCriticalSection;
+	FDelegateHandle WillDeactivateHandle;
+	FDelegateHandle WillEnterBackgroundHandle;
+	FDelegateHandle HasReactivatedHandle;
+	// Android broadcasts will-deactivate and will-enter-background back to back, and both run the
+	// background handler; the second finds the same refused events.
+	int32 BackgroundUnsavedReported = 0;
+	bool bBackgroundedSinceReactivation = false;
+	bool bReactivationFlushPending = false;
 
 	FString CachedApiKey;
 	FString CachedEndpointUrl;
@@ -323,6 +355,7 @@ private:
 
 	float TimeSinceLastFlush = 0.0f;
 	float TimeSinceLastHeartbeat = 0.0f;
+	bool bHeartbeatSampleArmed = false;
 	// Real wall-clock timestamp (FPlatformTime::Seconds) of the previous Tick.
 	// The flush/heartbeat timers accumulate this real delta instead of the
 	// engine-scaled DeltaTime so pausing or time dilation does not stall or
@@ -334,6 +367,7 @@ private:
 	int32 RejectedDurablePrefixEventCount = 0;
 	uint64 NextBatchId = 1;
 	bool bInitialized = false;
+	bool bDiscardInProgress = false;
 	bool bIsFlushing = false;
 	// Set only while a FlushBlocking pump loop is active, so the shared flush
 	// callbacks record delivery outcome into bBlockingFlushSawFailure. Game-thread

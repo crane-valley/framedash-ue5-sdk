@@ -14,10 +14,9 @@
 // build a generic sync-read-based async handle (OpenAsyncRead), return nullptr
 // (OpenMapped), or drop pak specialization (OpenReadNoBuffering) -- so a
 // packaged build sitting on FPakPlatformFile would severely regress ALL async
-// asset loading if we did not delegate. Tick / SetAsyncMinimumPriority /
-// lifecycle hooks are likewise starved if not forwarded. Therefore EVERY
-// non-pure virtual whose base default does not already route through a pure
-// virtual we delegate is overridden here to forward to LowerLevel. The
+// asset loading if we did not delegate, so non-pure virtuals are forwarded to LowerLevel -- except
+// Tick, InitializeNewAsyncIO and InitializeAfter*: the engine already delivers those to every chain
+// layer, and forwarding ran the layer below twice (pak per-frame CSV stats, -FileHostIP resync). The
 // async / mapped / no-buffering paths are delegation-ONLY (not metered) -- see
 // the IoDispatcher/async known gap below.
 //
@@ -40,7 +39,7 @@
 //   - A later re-init with bTrackDiskIo true re-enables counting via Install().
 //
 // Self-exclusion: the SDK's own offline-queue persistence
-// (Project/Saved/Framedash/offline-queue.json) is read through this same wrapper,
+// (Project/Saved/Framedash/offline-queue-<hash>.json) is read through this same wrapper,
 // so restoring/maintaining that queue would otherwise be reported as game
 // io.read_* -- a false spike exactly in telemetry-recovery sessions. The
 // persistence provider brackets its synchronous read with
@@ -82,11 +81,7 @@ public:
 
 	virtual bool ShouldBeUsed(IPlatformFile* Inner, const TCHAR* CmdLine) const override;
 	virtual bool Initialize(IPlatformFile* Inner, const TCHAR* CmdLine) override;
-	virtual void InitializeAfterSetActive() override { LowerLevel->InitializeAfterSetActive(); }
-	virtual void InitializeAfterProjectFilePath() override { LowerLevel->InitializeAfterProjectFilePath(); }
 	virtual void MakeUniquePakFilesForTheseFiles(const TArray<TArray<FString>>& InFiles) override { LowerLevel->MakeUniquePakFilesForTheseFiles(InFiles); }
-	virtual void InitializeNewAsyncIO() override { LowerLevel->InitializeNewAsyncIO(); }
-	virtual void Tick() override { LowerLevel->Tick(); }
 	virtual IPlatformFile* GetLowerLevel() override { return LowerLevel; }
 	virtual void SetLowerLevel(IPlatformFile* NewLowerLevel) override { LowerLevel = NewLowerLevel; }
 	virtual const TCHAR* GetName() const override { return TEXT("FramedashIoTracking"); }
