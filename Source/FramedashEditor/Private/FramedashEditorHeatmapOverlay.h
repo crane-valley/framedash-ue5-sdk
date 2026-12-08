@@ -27,6 +27,7 @@ public:
 	void SetWorldOffset(const FVector2D& WorldOffset);
 	void ClearData();
 	bool GetWorldBounds(FBox& OutBounds) const;
+	const FString& GetActiveMapId() const { return ActiveMap.MapId; }
 	uint64 GetDataRevision() const { return DataRevision; }
 	bool IsDataRevisionCurrent(uint64 Revision) const
 	{

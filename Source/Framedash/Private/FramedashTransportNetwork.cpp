@@ -194,6 +194,26 @@ void FFramedashTransport::DrainCompletedRequests()
 }
 
 
+void FFramedashTransport::CancelOutstandingRequests()
+{
+	TArray<TSharedPtr<IHttpRequest, ESPMode::ThreadSafe>> Requests;
+	{
+		FScopeLock Lock(&PendingCompletionsCS);
+		for (const auto& Entry : PendingCompletions)
+		{
+			TSharedPtr<IHttpRequest, ESPMode::ThreadSafe> Request = Entry->Request.Pin();
+			if (Request.IsValid() && !Entry->bComplete.load(std::memory_order_acquire))
+			{
+				Requests.Add(MoveTemp(Request));
+			}
+		}
+	}
+	for (const auto& Request : Requests)
+	{
+		Request->CancelRequest();
+	}
+}
+
 bool FFramedashTransport::SerializeToProtobuf(const TArray<FFramedashEvent>& Events, TArray<uint8>& OutBytes)
 {
 	std::vector<Framedash::FTelemetryEvent> SerializerEvents;
@@ -244,6 +264,7 @@ bool FFramedashTransport::CompressGzip(const TArray<uint8>& InData, TArray<uint8
 
 
 void FFramedashTransport::SendHttpRequest(
+	FStopToken StopToken,
 	TSharedRef<TArray<uint8>, ESPMode::ThreadSafe> Payload,
 	TSharedRef<TArray<FFramedashEvent>, ESPMode::ThreadSafe> Events,
 	int32 RetryCount,
@@ -287,7 +308,7 @@ void FFramedashTransport::SendHttpRequest(
 		MakeShared<FPendingCompletion, ESPMode::ThreadSafe>();
 
 	Pending->Continue =
-		[this, AliveFlagCopy, Payload, Events, RetryCount, FamilyIndex, bIsCompressed,
+		[this, AliveFlagCopy, StopToken, Payload, Events, RetryCount, FamilyIndex, bIsCompressed,
 			bSynchronous, OnTransientFailure, OnClosed, OnDropped]
 		(FPendingCompletion& Completion)
 	{
@@ -296,6 +317,9 @@ void FFramedashTransport::SendHttpRequest(
 			UE_LOG(LogFramedash, Warning, TEXT("Transport destroyed - dropping isolated HTTP completion."));
 			return;
 		}
+		// The owner settled a stopped wave itself, and a late report would end whatever flush it
+		// started since. A cross-origin redirect is still logged so the key can be rotated.
+		const bool bStopped = Framedash::FSendStopSource::IsStopped(StopToken);
 
 #if !UE_VERSION_OLDER_THAN(5, 4, 0)
 		// Keep the security decision on the game thread. The completion thread only
@@ -309,6 +333,10 @@ void FFramedashTransport::SendHttpRequest(
 			UE_LOG(LogFramedash, Error,
 				TEXT("Endpoint redirected across origin (%s -> %s); X-API-Key may be exposed. Dropping %d event(s) without retry."),
 				*EndpointUrl, *Completion.EffectiveUrl, Events->Num());
+			if (bStopped)
+			{
+				return;
+			}
 			if (OnDropped)
 			{
 				OnDropped(Events->Num());
@@ -320,6 +348,10 @@ void FFramedashTransport::SendHttpRequest(
 			return;
 		}
 #endif
+		if (bStopped)
+		{
+			return;
+		}
 
 #if FRAMEDASH_WITH_DIRECT_SOCKET_TLS
 		if (Completion.StatusCode == 0 && bFallbackEligible && EnsureSslReady())
@@ -328,14 +360,14 @@ void FFramedashTransport::SendHttpRequest(
 			UE_LOG(LogFramedash, Log, TEXT("Transport-level failure on primary connect; engaging direct-socket IPv4/IPv6 fallback (attempt %d)."), RetryCount + 1);
 #endif
 			StartDirectSocketFallback(
-				Payload, Events, RetryCount, FamilyIndex, bIsCompressed, bSynchronous,
+				StopToken, Payload, Events, RetryCount, FamilyIndex, bIsCompressed, bSynchronous,
 				OnTransientFailure, OnClosed, OnDropped);
 			return;
 		}
 #endif
 
 		HandleResponseOutcome(
-			Completion.StatusCode, Completion.ResponseSnippet, Completion.bHasResponse,
+			StopToken, Completion.StatusCode, Completion.ResponseSnippet, Completion.bHasResponse,
 			Payload, Events, RetryCount, FamilyIndex, bIsCompressed, bSynchronous,
 			OnTransientFailure, OnClosed, OnDropped);
 	};
@@ -374,6 +406,7 @@ void FFramedashTransport::SendHttpRequest(
 		Pending->bComplete.store(true, std::memory_order_release);
 	});
 
+	Pending->Request = Request;
 	{
 		FScopeLock Lock(&PendingCompletionsCS);
 		PendingCompletions.Add(Pending);
@@ -386,6 +419,7 @@ void FFramedashTransport::SendHttpRequest(
 }
 
 void FFramedashTransport::HandleResponseOutcome(
+	FStopToken StopToken,
 	int32 StatusCode,
 	const FString& ResponseSnippet,
 	bool bHasResponse,
@@ -442,11 +476,12 @@ void FFramedashTransport::HandleResponseOutcome(
 		}
 
 		FTSTicker::GetCoreTicker().AddTicker(
-			FTickerDelegate::CreateLambda([this, AliveFlagCopy, Payload, Events, RetryCount, FamilyIndex, bIsCompressed, bSynchronous, OnTransientFailure, OnClosed, OnDropped](float) -> bool
+			FTickerDelegate::CreateLambda([this, AliveFlagCopy, StopToken, Payload, Events, RetryCount, FamilyIndex, bIsCompressed, bSynchronous, OnTransientFailure, OnClosed, OnDropped](float) -> bool
 			{
-				if (!AliveFlagCopy->load(std::memory_order_acquire)) return false;
+				if (!AliveFlagCopy->load(std::memory_order_acquire) ||
+					Framedash::FSendStopSource::IsStopped(StopToken)) return false;
 				SendHttpRequest(
-					Payload, Events, RetryCount + 1, FamilyIndex, bIsCompressed,
+					StopToken, Payload, Events, RetryCount + 1, FamilyIndex, bIsCompressed,
 					bSynchronous, OnTransientFailure, OnClosed, OnDropped);
 				return false;
 			}),
@@ -465,7 +500,7 @@ void FFramedashTransport::HandleResponseOutcome(
 		// A reactive 413 split re-dispatches asynchronously (the blocking pump does not
 		// drive it); a blocking flush waiting on this batch resolves at its deadline with
 		// the events retained. 413 on an already batch-capped payload is rare.
-		SplitBatchAndResend(MoveTemp(LocalEvents), OnTransientFailure, OnClosed, OnDropped,   false);
+		SplitBatchAndResend(StopToken, MoveTemp(LocalEvents), OnTransientFailure, OnClosed, OnDropped,   false);
 		return;
 	}
 	case Framedash::ERetryAction::Fail:
@@ -569,12 +604,18 @@ bool FFramedashTransport::EnsureSslReady()
 		return false;
 	}
 
-	CertificateManager = &SslModule->GetCertificateManager();
+	TlsContext = FramedashDirectSocket::CreateTlsClientContext(CertManagerRef);
+	if (!TlsContext.IsValid())
+	{
+		UE_LOG(LogFramedash, Log, TEXT("TLS client context unavailable; direct-socket IPv4/IPv6 fallback disabled."));
+		return false;
+	}
 	bSslReady = true;
 	return true;
 }
 
 void FFramedashTransport::StartDirectSocketFallback(
+	FStopToken StopToken,
 	TSharedRef<TArray<uint8>, ESPMode::ThreadSafe> Payload,
 	TSharedRef<TArray<FFramedashEvent>, ESPMode::ThreadSafe> Events,
 	int32 RetryCount,
@@ -592,7 +633,7 @@ void FFramedashTransport::StartDirectSocketFallback(
 	// on the game thread, so the check-then-use there cannot interleave).
 	TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe> AliveFlagCopy = AliveFlag;
 	TSharedRef<FFramedashPlanCache, ESPMode::ThreadSafe> Cache = PlanCache.ToSharedRef();
-	ISslCertificateManager* Manager = CertificateManager;
+	TSharedPtr<FramedashDirectSocket::FTlsClientContext, ESPMode::ThreadSafe> Tls = TlsContext;
 	const FString Endpoint = EndpointUrl;
 	const std::string ApiKeyUtf8 = ToUtf8String(ApiKey);
 	const std::string SdkVersionUtf8 =
@@ -601,7 +642,7 @@ void FFramedashTransport::StartDirectSocketFallback(
 	TSharedRef<FPendingCompletion, ESPMode::ThreadSafe> Pending =
 		MakeShared<FPendingCompletion, ESPMode::ThreadSafe>();
 	Pending->Continue =
-		[this, AliveFlagCopy, Payload, Events, RetryCount, bIsCompressed,
+		[this, AliveFlagCopy, StopToken, Payload, Events, RetryCount, bIsCompressed,
 			bSynchronous, OnTransientFailure, OnClosed, OnDropped]
 		(FPendingCompletion& Completion)
 	{
@@ -610,8 +651,12 @@ void FFramedashTransport::StartDirectSocketFallback(
 			UE_LOG(LogFramedash, Warning, TEXT("Transport destroyed - dropping isolated direct-socket completion."));
 			return;
 		}
+		if (Framedash::FSendStopSource::IsStopped(StopToken))
+		{
+			return;
+		}
 		HandleResponseOutcome(
-			Completion.StatusCode, FString(),   false,
+			StopToken, Completion.StatusCode, FString(),   false,
 			Payload, Events, RetryCount, Completion.NextFamilyIndex, bIsCompressed,
 			bSynchronous, OnTransientFailure, OnClosed, OnDropped);
 	};
@@ -624,9 +669,16 @@ void FFramedashTransport::StartDirectSocketFallback(
 #endif
 	}
 
-	auto TaskBody = [AliveFlagCopy, Cache, Manager, Endpoint, ApiKeyUtf8, SdkVersionUtf8,
+	auto TaskBody = [AliveFlagCopy, StopToken, Cache, Tls, Endpoint, ApiKeyUtf8, SdkVersionUtf8,
 		Payload, FamilyIndex, bIsCompressed, Pending]() mutable
 	{
+		if (Framedash::FSendStopSource::IsStopped(StopToken))
+		{
+			// Published so the drain removes the entry instead of keeping it for the transport's life.
+			Pending->bComplete.store(true, std::memory_order_release);
+			return;
+		}
+
 		int32 FallbackStatus = 0;
 		int32 NextIndex = FamilyIndex;
 
@@ -640,7 +692,7 @@ void FFramedashTransport::StartDirectSocketFallback(
 			UE_LOG(LogFramedash, Verbose, TEXT("Direct-socket fallback skipped: no delivery plan (DNS resolution pending/failed or passthrough endpoint)."));
 #endif
 		}
-		if (Plan.IsValid() && !Plan->IsPassthrough())
+		if (Plan.IsValid() && !Plan->IsPassthrough() && Tls.IsValid())
 		{
 			const int32 AttemptCount = static_cast<int32>(Plan->Attempts.size());
 			const int32 Index = (FamilyIndex >= 0 && FamilyIndex < AttemptCount) ? FamilyIndex : 0;
@@ -649,7 +701,7 @@ void FFramedashTransport::StartDirectSocketFallback(
 				static_cast<long long>(Payload->Num()), bIsCompressed);
 			FallbackStatus = FramedashDirectSocket::PostBlocking(
 				*Plan, Index, Head, *Payload,
-				FramedashConstants::HttpTimeoutSeconds, *Manager);
+				FramedashConstants::HttpTimeoutSeconds, *Tls, *StopToken);
 
 			// The fallback itself failed at the transport level: TOGGLE to
 			// the other family for the next attempt (IPv4 <-> IPv6,

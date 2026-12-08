@@ -163,6 +163,7 @@ FFramedashTransport::~FFramedashTransport()
 // thread. If a future transport backend closes off-thread, the counter must become
 // atomic.
 void FFramedashTransport::SplitBatchAndResend(
+	FStopToken StopToken,
 	TArray<FFramedashEvent> Events,
 	FFramedashBatchFailureHandler OnTransientFailure,
 	FFramedashBatchClosedHandler OnClosed,
@@ -219,16 +220,36 @@ void FFramedashTransport::SplitBatchAndResend(
 	// dropping is enough for the caller to treat the whole flush as not fully delivered.
 	// bSynchronous propagates so a split issued inside a blocking flush keeps its children
 	// on the synchronous (game-thread) send path.
-	SendBatch(
-		MoveTemp(FirstHalf), MakeOffsetFailureHandler(OnTransientFailure, 0),
+	SendBatchUntilStopped(
+		StopToken, MoveTemp(FirstHalf), MakeOffsetFailureHandler(OnTransientFailure, 0),
 		FirstClosed, OnDropped, bSynchronous, DeadlineSeconds);
-	SendBatch(
-		MoveTemp(SecondHalf), MakeOffsetFailureHandler(OnTransientFailure, FirstHalfCount),
+	SendBatchUntilStopped(
+		StopToken, MoveTemp(SecondHalf), MakeOffsetFailureHandler(OnTransientFailure, FirstHalfCount),
 		SecondClosed, OnDropped, bSynchronous, DeadlineSeconds);
 }
 
 
+void FFramedashTransport::StopSending()
+{
+	SendStop.StopAll();
+	CancelOutstandingRequests();
+}
+
 void FFramedashTransport::SendBatch(
+	TArray<FFramedashEvent> Events,
+	FFramedashBatchFailureHandler OnTransientFailure,
+	FFramedashBatchClosedHandler OnClosed,
+	FFramedashBatchDroppedHandler OnDropped,
+	bool bSynchronous,
+	double DeadlineSeconds)
+{
+	SendBatchUntilStopped(
+		SendStop.GetToken(), MoveTemp(Events), MoveTemp(OnTransientFailure), MoveTemp(OnClosed),
+		MoveTemp(OnDropped), bSynchronous, DeadlineSeconds);
+}
+
+void FFramedashTransport::SendBatchUntilStopped(
+	FStopToken StopToken,
 	TArray<FFramedashEvent> Events,
 	FFramedashBatchFailureHandler OnTransientFailure,
 	FFramedashBatchClosedHandler OnClosed,
@@ -256,7 +277,7 @@ void FFramedashTransport::SendBatch(
 	{
 		UE_LOG(LogFramedash, Log, TEXT("Batch exceeds wire caps. Splitting %d events."), Events.Num());
 		SplitBatchAndResend(
-			MoveTemp(Events), MoveTemp(OnTransientFailure), MoveTemp(OnClosed),
+			StopToken, MoveTemp(Events), MoveTemp(OnTransientFailure), MoveTemp(OnClosed),
 			MoveTemp(OnDropped), bSynchronous, DeadlineSeconds);
 		return;
 	}
@@ -265,7 +286,7 @@ void FFramedashTransport::SendBatch(
 	{
 		UE_LOG(LogFramedash, Log, TEXT("Batch too large. Splitting %d events."), Events.Num());
 		SplitBatchAndResend(
-			MoveTemp(Events), MoveTemp(OnTransientFailure), MoveTemp(OnClosed),
+			StopToken, MoveTemp(Events), MoveTemp(OnTransientFailure), MoveTemp(OnClosed),
 			MoveTemp(OnDropped), bSynchronous, DeadlineSeconds);
 		return;
 	}
@@ -277,7 +298,7 @@ void FFramedashTransport::SendBatch(
 			TEXT("Blocking batch estimate exceeds %lld bytes. Splitting %d events."),
 			Framedash::FBatchPolicy::MaxBlockingChunkBytes, Events.Num());
 		SplitBatchAndResend(
-			MoveTemp(Events), MoveTemp(OnTransientFailure), MoveTemp(OnClosed),
+			StopToken, MoveTemp(Events), MoveTemp(OnTransientFailure), MoveTemp(OnClosed),
 			MoveTemp(OnDropped), bSynchronous, DeadlineSeconds);
 		return;
 	}
@@ -307,6 +328,7 @@ void FFramedashTransport::SendBatch(
 	auto TaskBody = [
 		this,
 		AliveFlagCopy,
+		StopToken,
 		PendingDispatchQueueCopy,
 		Events = MoveTemp(Events),
 		OnTransientFailure = MoveTemp(OnTransientFailure),
@@ -316,7 +338,9 @@ void FFramedashTransport::SendBatch(
 		DeadlineSeconds
 	]() mutable
 	{
-		if (!AliveFlagCopy->load(std::memory_order_acquire)) return;
+		// A stopped send's batch is owned elsewhere: compressing it is wasted and a drop log is false.
+		if (!AliveFlagCopy->load(std::memory_order_acquire) ||
+			Framedash::FSendStopSource::IsStopped(StopToken)) return;
 
 		auto FailAtDeadline = [&Events, &OnTransientFailure, &OnClosed]()
 		{
@@ -341,6 +365,7 @@ void FFramedashTransport::SendBatch(
 		TArray<uint8> ProtoBytes;
 		if (!SerializeToProtobuf(Events, ProtoBytes))
 		{
+			if (Framedash::FSendStopSource::IsStopped(StopToken)) return;
 			UE_LOG(LogFramedash, Error, TEXT("Protobuf serialization failed. %d events dropped."), Events.Num());
 			// A serialize failure is a permanent drop: report it as such (OnDropped) in
 			// addition to closing the batch. In synchronous mode we are already on the
@@ -355,9 +380,10 @@ void FFramedashTransport::SendBatch(
 			{
 				FFramedashTransport::EnqueuePendingDispatch(
 					PendingDispatchQueueCopy,
-					[AliveFlagCopy, OnClosed, OnDropped, DroppedEventCount]()
+					[AliveFlagCopy, StopToken, OnClosed, OnDropped, DroppedEventCount]()
 				{
-					if (!AliveFlagCopy->load(std::memory_order_acquire)) return;
+					if (!AliveFlagCopy->load(std::memory_order_acquire) ||
+						Framedash::FSendStopSource::IsStopped(StopToken)) return;
 					if (OnDropped) { OnDropped(DroppedEventCount); }
 					if (OnClosed) { OnClosed(DroppedEventCount); }
 				});
@@ -372,6 +398,7 @@ void FFramedashTransport::SendBatch(
 			UE_LOG(LogFramedash, Warning, TEXT("Gzip compression failed, sending uncompressed."));
 			CompressedBytes = MoveTemp(ProtoBytes);
 		}
+		if (Framedash::FSendStopSource::IsStopped(StopToken)) return;
 
 		if (bSynchronous && FPlatformTime::Seconds() >= DeadlineSeconds)
 		{
@@ -385,20 +412,21 @@ void FFramedashTransport::SendBatch(
 			{
 				UE_LOG(LogFramedash, Log, TEXT("Payload too large. Splitting %d events."), Events.Num());
 				SplitBatchAndResend(
-					MoveTemp(Events), MoveTemp(OnTransientFailure), MoveTemp(OnClosed),
+					StopToken, MoveTemp(Events), MoveTemp(OnTransientFailure), MoveTemp(OnClosed),
 					MoveTemp(OnDropped),   true, DeadlineSeconds);
 			}
 			else
 			{
 				FFramedashTransport::EnqueuePendingDispatch(
 					PendingDispatchQueueCopy,
-					[this, AliveFlagCopy, Events = MoveTemp(Events), OnTransientFailure,
+					[this, AliveFlagCopy, StopToken, Events = MoveTemp(Events), OnTransientFailure,
 						OnClosed, OnDropped, DeadlineSeconds]() mutable
 				{
-					if (!AliveFlagCopy->load(std::memory_order_acquire)) return;
+					if (!AliveFlagCopy->load(std::memory_order_acquire) ||
+						Framedash::FSendStopSource::IsStopped(StopToken)) return;
 					UE_LOG(LogFramedash, Log, TEXT("Payload too large. Splitting %d events."), Events.Num());
 					SplitBatchAndResend(
-						MoveTemp(Events), MoveTemp(OnTransientFailure), MoveTemp(OnClosed),
+						StopToken, MoveTemp(Events), MoveTemp(OnTransientFailure), MoveTemp(OnClosed),
 						MoveTemp(OnDropped),   false, DeadlineSeconds);
 				});
 			}
@@ -417,7 +445,7 @@ void FFramedashTransport::SendBatch(
 			// Already on the game thread: dispatch the request directly. ProcessRequest is
 			// non-blocking; the HTTP thread publishes completion for the blocking pump's
 			// transport-local drain.
-			SendHttpRequest(Payload, OriginalEvents,   0,   0,
+			SendHttpRequest(StopToken, Payload, OriginalEvents,   0,   0,
 				bIsCompressed,   true, MoveTemp(OnTransientFailure),
 				MoveTemp(OnClosed), MoveTemp(OnDropped));
 		}
@@ -425,11 +453,12 @@ void FFramedashTransport::SendBatch(
 		{
 			FFramedashTransport::EnqueuePendingDispatch(
 				PendingDispatchQueueCopy,
-				[this, AliveFlagCopy, Payload, OriginalEvents, bIsCompressed,
+				[this, AliveFlagCopy, StopToken, Payload, OriginalEvents, bIsCompressed,
 					OnTransientFailure, OnClosed, OnDropped]()
 			{
-				if (!AliveFlagCopy->load(std::memory_order_acquire)) return;
-				SendHttpRequest(Payload, OriginalEvents,   0,   0,
+				if (!AliveFlagCopy->load(std::memory_order_acquire) ||
+					Framedash::FSendStopSource::IsStopped(StopToken)) return;
+				SendHttpRequest(StopToken, Payload, OriginalEvents,   0,   0,
 					bIsCompressed,   false, OnTransientFailure, OnClosed, OnDropped);
 			});
 		}

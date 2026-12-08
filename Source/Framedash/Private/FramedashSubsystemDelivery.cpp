@@ -16,6 +16,8 @@
 #include "FramedashIoStats.h"
 #include "FramedashIoTrackingPlatformFile.h"
 #include "FramedashMapLoadTimer.h"
+#include "FramedashInFlightClaims.h"
+#include "FramedashSerialOpQueue.h"
 
 #include "Async/Async.h"
 #include "Misc/EngineVersion.h"
@@ -28,6 +30,7 @@
 #include "Engine/World.h"
 #include "FramedashCameraMath.h"
 
+
 void UFramedashSubsystem::Flush()
 {
 	if (bIsFlushing) return;
@@ -39,25 +42,13 @@ void UFramedashSubsystem::Flush()
 
 	TArray<FFramedashEvent> Events = EventBuffer->DequeueAll();
 
-	int32 SendCount = Events.Num();
-
 	// Durable-prefix ordering: never send fresh events ahead of an unacknowledged restored
-	// prefix. When the buffer holds more than the prefix, send only the prefix this wave.
-	const int32 PersistedEventsInBuffer = FMath::Min(PendingPersistedEventsToAck, Events.Num());
-	if (PersistedEventsInBuffer > 0 && PersistedEventsInBuffer < SendCount)
-	{
-		SendCount = PersistedEventsInBuffer;
-	}
-
-	// A blocking wave stays at one normal batch, while the transport further halves an
+	// prefix. A blocking wave stays at one normal batch, while the transport further halves an
 	// attribute-heavy wave until each inline serialize/gzip estimate is at most 1 MiB and
 	// checks the shared deadline between children. Deferred events stay buffered for the
-	// next wave. The async cadence remains uncapped here because its CPU work stays off the
-	// game thread.
-	if (bObserveFlushDelivery && SendCount > FramedashConstants::MaxBatchSize)
-	{
-		SendCount = FramedashConstants::MaxBatchSize;
-	}
+	// next wave.
+	const int32 SendCount = Framedash::PlanFlushWave(Events.Num(), PendingPersistedEventsToAck,
+		bObserveFlushDelivery, FramedashConstants::MaxBatchSize, FramedashConstants::MaxPersistedEvents);
 
 	if (SendCount < Events.Num())
 	{
@@ -75,8 +66,7 @@ void UFramedashSubsystem::Flush()
 		EstimatedPayloadBytes = FlushPolicy->EstimatePayloadBytes(DeferredEvents.Num());
 	}
 
-	int32 PersistedEventCount = 0;
-	const uint64 BatchId = TrackInFlightBatch(Events, PersistedEventCount);
+	const uint64 BatchId = TrackInFlightBatch(Events);
 
 #if UE_BUILD_DEBUG || UE_BUILD_DEVELOPMENT
 	UE_LOG(LogFramedash, Log, TEXT("Flushing %d events."), Events.Num());
@@ -85,7 +75,7 @@ void UFramedashSubsystem::Flush()
 #endif
 	Transport->SendBatch(
 		MoveTemp(Events),
-		[this, PersistedEventCount, BatchId](TArray<FFramedashEvent>&& FailedEvents, int32 FailedEventOffset)
+		[this, BatchId](TArray<FFramedashEvent>&& FailedEvents, int32 FailedEventOffset)
 		{
 			// A synchronous FlushBlocking is waiting on this wave: record that a batch
 			// failed and was queued for retry so it returns false (delivery unconfirmed)
@@ -96,22 +86,24 @@ void UFramedashSubsystem::Flush()
 			{
 				bBlockingFlushSawFailure = true;
 			}
-			const int32 PersistedFailureCount = FMath::Clamp(PersistedEventCount - FailedEventOffset, 0, FailedEvents.Num());
-			if (PersistedFailureCount > 0)
-			{
-				FailedEvents.RemoveAt(0, PersistedFailureCount, FRAMEDASH_ALLOW_SHRINKING_NO);
-			}
-			// BatchId lets the queue-off path reject a stale failure after shutdown or close,
-			// so only the request that still owns the tracked batch can re-enqueue it.
-			PersistFailedEvents(MoveTemp(FailedEvents), BatchId);
+			// The endpoint is not taking events, so a reactivation flush would only start another
+			// retry cycle; the regular triggers send the rest.
+			bReactivationFlushPending = false;
+			PersistFailedEvents(MoveTemp(FailedEvents), BatchId, FailedEventOffset);
 		},
 		[this, BatchId](int32 DeliveredLeadingEventCount)
 		{
 			CloseInFlightBatch(BatchId, DeliveredLeadingEventCount);
 			bIsFlushing = false;
+			if (bReactivationFlushPending)
+			{
+				bReactivationFlushPending = false;
+				Flush();
+			}
 		},
 		[this](int32  )
 		{
+			bReactivationFlushPending = false;
 			// The batch was permanently dropped WITHOUT delivery (endpoint insecure,
 			// serialize failure, cross-origin redirect, or a poison/non-retryable HTTP
 			// status such as a 401 invalid key). Both success and a poison-drop close with
@@ -157,17 +149,18 @@ bool UFramedashSubsystem::FlushBlocking(int32 TimeoutMs)
 		return false;
 	}
 
+	const int32 BudgetMs = FMath::Min(TimeoutMs, FramedashConstants::MaxFlushBlockingMs);
+	const double Deadline = FPlatformTime::Seconds() + static_cast<double>(BudgetMs) / 1000.0;
+
 	// Nothing buffered and no flush in flight: the documented contract returns true
 	// ("or there was nothing to send") without entering the timed wait. Applying the
 	// strict-budget verdict to an idle SDK could otherwise report false under a tiny
-	// positive budget or a deschedule right after the deadline is computed.
+	// positive budget or a deschedule right after the deadline is computed. Events handed back
+	// by a failed queue write, or an append still running, are not delivered yet.
 	if (!bIsFlushing && EventBuffer->IsEmpty())
 	{
-		return true;
+		return !HasUnsettledPersistence();
 	}
-
-	const int32 BudgetMs = FMath::Min(TimeoutMs, FramedashConstants::MaxFlushBlockingMs);
-	const double Deadline = FPlatformTime::Seconds() + static_cast<double>(BudgetMs) / 1000.0;
 
 	// Observe delivery for the duration of the wait so the shared flush callbacks
 	// (which run on this thread during the pump) can distinguish delivery from a
@@ -193,9 +186,7 @@ bool UFramedashSubsystem::FlushBlocking(int32 TimeoutMs)
 	// wave to MaxBatchSize, and the transport size-splits attribute-heavy batches so the
 	// shared deadline is checked before and after each <=1 MiB estimated serialize/gzip
 	// unit. A single event is the only accepted indivisible residual. On failure the normal
-	// retention callbacks set bBlockingFlushSawFailure. Stop before a later wave: dispatch
-	// advances the persisted-prefix cursor, but only contiguous delivery advances the disk
-	// head, so crossing a failed wave could acknowledge the wrong durable events (#1317).
+	// retention callbacks set bBlockingFlushSawFailure, and later waves are not dispatched.
 	while (!EventBuffer->IsEmpty() && !bBlockingFlushSawFailure &&
 		FPlatformTime::Seconds() < Deadline)
 	{
@@ -219,13 +210,13 @@ bool UFramedashSubsystem::FlushBlocking(int32 TimeoutMs)
 	// reports that confirmation landed past the caller's budget. Mirrors the Unity/Godot
 	// strict-budget contract.
 	const bool bWithinBudget = FPlatformTime::Seconds() < Deadline;
-	const bool bDelivered = bWithinBudget &&
-		!bIsFlushing && EventBuffer->IsEmpty() && !bBlockingFlushSawFailure;
+	const bool bDelivered = bWithinBudget && !bIsFlushing && EventBuffer->IsEmpty() &&
+		!bBlockingFlushSawFailure && !HasUnsettledPersistence();
 
 	// Keep an unresolved BatchId tracked after timeout. Its actual result now owns the only
 	// decision: success closes exactly once, transient exhaustion re-enqueues once when the
 	// queue is off, and a permanent rejection closes without creating a retry copy. If the
-	// subsystem shuts down first, PersistInFlightBatches runs before transport destruction
+	// subsystem shuts down first, TakeUnpersistedEvents runs before transport destruction
 	// and applies the configured persistence policy.
 	return bDelivered;
 }
@@ -257,9 +248,8 @@ void UFramedashSubsystem::PumpTelemetryDelivery()
 	}
 }
 
-uint64 UFramedashSubsystem::TrackInFlightBatch(const TArray<FFramedashEvent>& Events, int32& OutPersistedEventCount)
+uint64 UFramedashSubsystem::TrackInFlightBatch(const TArray<FFramedashEvent>& Events)
 {
-	OutPersistedEventCount = 0;
 	// Track batches even when the offline queue is disabled so their actual outcome remains
 	// authoritative after a FlushBlocking timeout: transient failure can re-enqueue once,
 	// while success or permanent rejection removes the only retained copy. Shutdown also
@@ -270,7 +260,6 @@ uint64 UFramedashSubsystem::TrackInFlightBatch(const TArray<FFramedashEvent>& Ev
 	const uint64 BatchId = NextBatchId++;
 	const int32 PersistedEventCount = FMath::Min(PendingPersistedEventsToAck, Events.Num());
 	PendingPersistedEventsToAck -= PersistedEventCount;
-	OutPersistedEventCount = PersistedEventCount;
 
 	FInFlightBatch InFlightBatch;
 	InFlightBatch.PersistedEventCount = PersistedEventCount;
@@ -279,6 +268,7 @@ uint64 UFramedashSubsystem::TrackInFlightBatch(const TArray<FFramedashEvent>& Ev
 	{
 		InFlightBatch.Events.Add(Events[Index]);
 	}
+	InFlightBatch.Claimed.Init(false, InFlightBatch.Events.Num());
 	InFlightBatches.Add(BatchId, MoveTemp(InFlightBatch));
 	return BatchId;
 }
@@ -301,60 +291,146 @@ void UFramedashSubsystem::CloseInFlightBatch(uint64 BatchId, int32 DeliveredLead
 	}
 
 	const int32 DeliveredPersistedEventCount = FMath::Min(PersistedEventCount, DeliveredLeadingEventCount);
-	if (DeliveredPersistedEventCount > 0 && PersistenceProvider.IsValid())
+	if (PersistedEventCount > 0 && PersistenceProvider.IsValid() && PersistenceQueue)
 	{
-		if (PersistenceProvider->DropOldest(DeliveredPersistedEventCount))
+		TSharedPtr<IPersistenceProvider, ESPMode::ThreadSafe> Provider = PersistenceProvider;
+		// Prefix waves run one at a time, so this acknowledgement is positionally next. A wave
+		// that did not deliver its whole prefix leaves events at the file head that later
+		// acknowledgements would otherwise delete.
+		const bool bPrefixIncomplete = DeliveredPersistedEventCount < PersistedEventCount;
+		PersistenceQueue->Submit([Provider, DeliveredPersistedEventCount, bPrefixIncomplete]()
 		{
-			UE_LOG(LogFramedash, Log, TEXT("Acknowledged %d persisted event(s)."), DeliveredPersistedEventCount);
-		}
-		else
-		{
-			UE_LOG(LogFramedash, Warning, TEXT("Failed to acknowledge %d persisted event(s)."), DeliveredPersistedEventCount);
-		}
+			if (DeliveredPersistedEventCount > 0 && !Provider->DropOldest(DeliveredPersistedEventCount))
+			{
+				UE_LOG(LogFramedash, Warning, TEXT("Failed to acknowledge %d persisted event(s)."), DeliveredPersistedEventCount);
+			}
+			if (bPrefixIncomplete)
+			{
+				Provider->StopAcknowledging();
+			}
+		});
 	}
 }
 
-void UFramedashSubsystem::PersistInFlightBatches()
+TArray<FFramedashEvent> UFramedashSubsystem::TakeUnpersistedEvents()
 {
-	if (!PersistenceProvider.IsValid())
-	{
-		return;
-	}
-
 	TArray<FFramedashEvent> Events;
 	{
 		FScopeLock Lock(&InFlightCriticalSection);
-		for (auto&& Batch : InFlightBatches)
+		InFlightBatches.KeySort(TLess<uint64>());
+		for (auto&& Pair : InFlightBatches)
 		{
-			for (auto&& Event : Batch.Value.Events)
+			FInFlightBatch& Batch = Pair.Value;
+			Framedash::ClaimRemaining(Batch.Claimed, Batch.Events.Num(), [&Events, &Batch](int32 FreshIndex)
 			{
-				Events.Add(MoveTemp(Event));
-			}
+				Events.Add(MoveTemp(Batch.Events[FreshIndex]));
+			});
 		}
 		InFlightBatches.Empty();
 	}
 
-	if (Events.Num() == 0)
+	if (EventBuffer.IsValid())
 	{
-		return;
+		TArray<FFramedashEvent> Buffered = EventBuffer->DequeueAll();
+		// The restored prefix is still in the durable queue; re-appending it would duplicate it
+		// on the next launch.
+		const int32 DurableCount = FMath::Min(PendingPersistedEventsToAck, Buffered.Num());
+		for (int32 Index = DurableCount; Index < Buffered.Num(); ++Index)
+		{
+			Events.Add(MoveTemp(Buffered[Index]));
+		}
 	}
-
-	if (!bOfflineQueueEnabled)
-	{
-		UE_LOG(LogFramedash, Warning, TEXT("Shutdown: offline queue disabled, dropping %d in-flight event(s)."), Events.Num());
-	}
-	else if (PersistenceProvider->Append(Events))
-	{
-		UE_LOG(LogFramedash, Log, TEXT("Shutdown: persisted %d in-flight event(s) for next run."), Events.Num());
-	}
-	else
-	{
-		UE_LOG(LogFramedash, Warning, TEXT("Shutdown: %d in-flight event(s) could not be persisted."), Events.Num());
-	}
+	return Events;
 }
 
-void UFramedashSubsystem::PersistFailedEvents(TArray<FFramedashEvent>&& Events, uint64 BatchId)
+bool UFramedashSubsystem::AppendAndWait(const TArray<FFramedashEvent>& Events, bool bWholeOnly, FFramedashAppendOutcome& OutOutcome)
 {
+	OutOutcome = FFramedashAppendOutcome();
+	if (!PersistenceProvider.IsValid() || !PersistenceQueue)
+	{
+		return false;
+	}
+	struct FResult
+	{
+		bool bSaved = false;
+		FFramedashAppendOutcome Outcome;
+	};
+	TSharedPtr<IPersistenceProvider, ESPMode::ThreadSafe> Provider = PersistenceProvider;
+	TSharedRef<FResult, ESPMode::ThreadSafe> Result = MakeShared<FResult, ESPMode::ThreadSafe>();
+	PersistenceQueue->Submit([Provider, Events, bWholeOnly, Result]()
+	{
+		Result->bSaved = Provider->Append(Events, bWholeOnly, Result->Outcome);
+	});
+	WaitForPersistence();
+	OutOutcome = Result->Outcome;
+	return Result->bSaved;
+}
+
+void UFramedashSubsystem::SubmitAppend(TArray<FFramedashEvent>&& Events, bool bWholeOnly, const TCHAR* Context)
+{
+	const int32 EventCount = Events.Num();
+	if (EventCount == 0)
+	{
+		return;
+	}
+	if (!PersistenceProvider.IsValid() || !PersistenceQueue)
+	{
+		UE_LOG(LogFramedash, Warning, TEXT("Failed to persist %d event(s) %s."), EventCount, Context);
+		return;
+	}
+
+	TSharedPtr<IPersistenceProvider, ESPMode::ThreadSafe> Provider = PersistenceProvider;
+	TSharedPtr<FFramedashReturnedEvents, ESPMode::ThreadSafe> Returned = ReturnedEvents;
+	if (Returned.IsValid())
+	{
+		++Returned->PendingAppends;
+	}
+	PersistenceQueue->Submit([Provider, Returned, Events = MoveTemp(Events), EventCount, bWholeOnly, Context]()
+	{
+		FFramedashAppendOutcome Outcome;
+		const bool bSaved = Provider->Append(Events, bWholeOnly, Outcome);
+		const int32 Kept = bSaved ? FMath::Clamp(Outcome.Accepted, 0, EventCount) : 0;
+		if (!bSaved)
+		{
+			UE_LOG(LogFramedash, Warning, TEXT("Failed to persist %d event(s) %s; returning them to the buffer."), EventCount, Context);
+		}
+		else if (Kept < EventCount)
+		{
+			UE_LOG(LogFramedash, Warning, TEXT("Offline queue full: persisted %d of %d event(s) %s; returning the rest to the buffer."),
+				Kept, EventCount, Context);
+		}
+		else
+		{
+			UE_LOG(LogFramedash, Log, TEXT("Persisted %d event(s) %s."), EventCount, Context);
+		}
+		if (Returned.IsValid())
+		{
+			FScopeLock Lock(&Returned->CriticalSection);
+			for (int32 Index = Kept; Index < EventCount; ++Index)
+			{
+				Returned->Events.Add(Events[Index]);
+			}
+			--Returned->PendingAppends;
+		}
+	});
+}
+
+void UFramedashSubsystem::PersistFailedEvents(TArray<FFramedashEvent>&& FailedEvents, uint64 BatchId, int32 FailedEventOffset)
+{
+	TArray<FFramedashEvent> Events;
+	{
+		FScopeLock Lock(&InFlightCriticalSection);
+		FInFlightBatch* Batch = InFlightBatches.Find(BatchId);
+		if (Batch == nullptr)
+		{
+			return;
+		}
+		Framedash::ClaimFailedSlice(Batch->Claimed, Batch->Events.Num(), Batch->PersistedEventCount,
+			FailedEventOffset, FailedEvents.Num(), [&Events, &FailedEvents](int32 SliceIndex)
+			{
+				Events.Add(MoveTemp(FailedEvents[SliceIndex]));
+			});
+	}
 	if (Events.Num() == 0)
 	{
 		return;
@@ -362,23 +438,9 @@ void UFramedashSubsystem::PersistFailedEvents(TArray<FFramedashEvent>&& Events, 
 
 	if (!bOfflineQueueEnabled)
 	{
-		// No disk queue to persist to. Re-enqueue the failed events in the bounded
-		// in-memory ring buffer instead of dropping them, so a transient send failure
-		// does not lose telemetry -- honoring the no-loss contract (including a
-		// FlushBlocking timeout) for the queue-off configuration too. This strictly
-		// improves durability and adds no disk I/O; the events are retried on the next
-		// flush. With the queue off there is no restored durable prefix, so a plain
-		// Enqueue cannot violate the positional-ack invariant. Runs on the game thread
-		// (the flush callback), same as every other EventBuffer access. If the buffer is
-		// already gone (shutdown teardown) there is nothing to do but drop. BatchId presence
-		// proves this callback still owns an outstanding batch; shutdown or a prior close
-		// makes a stale result inert instead of repopulating the buffer.
-		bool bStillTracked = false;
-		{
-			FScopeLock Lock(&InFlightCriticalSection);
-			bStillTracked = InFlightBatches.Contains(BatchId);
-		}
-		if (bStillTracked && EventBuffer.IsValid())
+		// No disk queue: re-enqueue in the bounded ring so a transient failure (including a
+		// FlushBlocking timeout) is retried by a later flush instead of lost.
+		if (EventBuffer.IsValid())
 		{
 			for (auto&& Event : Events)
 			{
@@ -388,62 +450,266 @@ void UFramedashSubsystem::PersistFailedEvents(TArray<FFramedashEvent>&& Events, 
 		return;
 	}
 
-	TSharedPtr<IPersistenceProvider, ESPMode::ThreadSafe> PersistenceProviderForFailure = PersistenceProvider;
-	const int32 EventCount = Events.Num();
-	if (!PersistenceProviderForFailure.IsValid())
-	{
-		UE_LOG(LogFramedash, Warning, TEXT("Failed to persist %d event(s) after transient send failure."), EventCount);
-		return;
-	}
+	SubmitAppend(MoveTemp(Events), true, TEXT("after transient send failure"));
+}
 
-	TFuture<void> PersistenceTask = Async(
-		EAsyncExecution::ThreadPool,
-		[PersistenceProviderForFailure, Events = MoveTemp(Events), EventCount]() mutable
-		{
-			const bool bSaved = PersistenceProviderForFailure->Append(Events);
-			AsyncTask(ENamedThreads::GameThread, [EventCount, bSaved]()
-			{
-				if (bSaved)
-				{
-					UE_LOG(LogFramedash, Warning, TEXT("Persisted %d event(s) after transient send failure."), EventCount);
-				}
-				else
-				{
-					UE_LOG(LogFramedash, Warning, TEXT("Failed to persist %d event(s) after transient send failure."), EventCount);
-				}
-			});
-		});
-
+void UFramedashSubsystem::WaitForPersistence()
+{
+	if (PersistenceQueue)
 	{
-		FScopeLock Lock(&FailurePersistenceCriticalSection);
-		for (int32 Index = FailurePersistenceTasks.Num() - 1; Index >= 0; --Index)
-		{
-			if (FailurePersistenceTasks[Index].IsReady())
-			{
-				FailurePersistenceTasks.RemoveAtSwap(Index, 1, FRAMEDASH_ALLOW_SHRINKING_NO);
-			}
-		}
-		FailurePersistenceTasks.Add(MoveTemp(PersistenceTask));
+		PersistenceQueue->WaitUntilIdle();
 	}
 }
 
-void UFramedashSubsystem::WaitForFailurePersistenceTasks()
+void UFramedashSubsystem::HandleApplicationWillEnterBackground()
 {
-	while (true)
+	// iOS and Android broadcast these on the game thread; anything else would race the
+	// game-thread-only buffer and transport state.
+	if (!bInitialized || !IsInGameThread() || !EventBuffer.IsValid())
 	{
-		TArray<TFuture<void>> Tasks;
-		{
-			FScopeLock Lock(&FailurePersistenceCriticalSection);
-			if (FailurePersistenceTasks.Num() == 0)
-			{
-				return;
-			}
-			Tasks = MoveTemp(FailurePersistenceTasks);
-		}
+		return;
+	}
+	bBackgroundedSinceReactivation = true;
+	bReactivationFlushPending = false;
+	if (!bOfflineQueueEnabled)
+	{
+		Flush();
+		return;
+	}
+	WaitForPersistence();
+	ReclaimReturnedEvents();
+	// The OS may suspend or kill the app once this returns, so a mirror rewrite must land even
+	// when there is nothing new to append.
+	SubmitRewriteIfDiverged();
+	WaitForPersistence();
 
-		for (auto&& Task : Tasks)
+	// Buffered events go first: when the file then held exactly the durable prefix, they extend
+	// it and stay in the buffer, so the first flush after resume delivers and acknowledges them.
+	// Otherwise persisted events leave memory and are sent on the next launch rather than twice
+	// now. An in-flight batch is persisted too, and its send is then stopped. Whatever the queue
+	// does not accept stays in memory. Never-sent buffered events may be split at the cap; each
+	// in-flight batch and the returned events are persisted whole.
+	TArray<FFramedashEvent> Buffered = EventBuffer->DequeueAll();
+	const int32 DurableCount = FMath::Min(PendingPersistedEventsToAck, Buffered.Num());
+	TArray<FFramedashEvent> BufferedFresh;
+	for (int32 Index = DurableCount; Index < Buffered.Num(); ++Index)
+	{
+		BufferedFresh.Add(Buffered[Index]);
+	}
+	FFramedashAppendOutcome BufferedOutcome;
+	const bool bBufferedSaved = BufferedFresh.Num() > 0 && AppendAndWait(BufferedFresh, false, BufferedOutcome);
+	const int32 BufferedAccepted = bBufferedSaved ? FMath::Clamp(BufferedOutcome.Accepted, 0, BufferedFresh.Num()) : 0;
+	const bool bExtendsPrefix = Framedash::ExtendsDurablePrefix(bBufferedSaved, BufferedOutcome.PriorSize, DurableCount);
+
+	const int32 KeepBufferedFrom = DurableCount + (bExtendsPrefix ? 0 : BufferedAccepted);
+	for (int32 Index = 0; Index < Buffered.Num(); ++Index)
+	{
+		if (Index < DurableCount || Index >= KeepBufferedFrom)
 		{
-			Task.Wait();
+			EventBuffer->Enqueue(MoveTemp(Buffered[Index]));
 		}
+	}
+	if (bExtendsPrefix)
+	{
+		PendingPersistedEventsToAck = DurableCount + BufferedAccepted;
+	}
+
+	struct FInFlightUnit
+	{
+		uint64 BatchId = 0;
+		TArray<int32> FreshIndices;
+		TArray<FFramedashEvent> Events;
+	};
+	TArray<FInFlightUnit> InFlightUnits;
+	{
+		FScopeLock Lock(&InFlightCriticalSection);
+		InFlightBatches.KeySort(TLess<uint64>());
+		for (const auto& Pair : InFlightBatches)
+		{
+			const FInFlightBatch& Batch = Pair.Value;
+			FInFlightUnit Unit;
+			Unit.BatchId = Pair.Key;
+			for (int32 FreshIndex = 0; FreshIndex < Batch.Events.Num(); ++FreshIndex)
+			{
+				if (!Batch.Claimed[FreshIndex])
+				{
+					Unit.FreshIndices.Add(FreshIndex);
+					Unit.Events.Add(Batch.Events[FreshIndex]);
+				}
+			}
+			if (Unit.Events.Num() > 0)
+			{
+				InFlightUnits.Add(MoveTemp(Unit));
+			}
+		}
+	}
+	int32 Attempted = BufferedFresh.Num();
+	int32 Persisted = BufferedAccepted;
+	for (const auto& Unit : InFlightUnits)
+	{
+		Attempted += Unit.Events.Num();
+		FFramedashAppendOutcome UnitOutcome;
+		if (!AppendAndWait(Unit.Events, true, UnitOutcome) || UnitOutcome.Accepted < Unit.Events.Num())
+		{
+			continue;
+		}
+		Persisted += Unit.Events.Num();
+		FScopeLock Lock(&InFlightCriticalSection);
+		if (FInFlightBatch* Batch = InFlightBatches.Find(Unit.BatchId))
+		{
+			for (const auto FreshIndex : Unit.FreshIndices)
+			{
+				Batch->Claimed[FreshIndex] = true;
+			}
+		}
+	}
+
+	// A retry, split half or fallback resuming after the app returns would post a batch the queue
+	// now holds, and the next launch would send it again in a different envelope. A request the
+	// server had already accepted before this point stays the accepted ADR 0025 duplicate.
+	TArray<uint64> StoppedBatchIds;
+	{
+		FScopeLock Lock(&InFlightCriticalSection);
+		Framedash::FInFlightStopPlan StopPlan;
+		for (const auto& Pair : InFlightBatches)
+		{
+			StopPlan.AddWave(Pair.Value.Claimed, Pair.Value.Events.Num());
+		}
+		if (StopPlan.ShouldStop())
+		{
+			InFlightBatches.GenerateKeyArray(StoppedBatchIds);
+		}
+	}
+	if (StoppedBatchIds.Num() > 0 && Transport.IsValid())
+	{
+		Transport->StopSending();
+		// The stopped sends never report, so their waves are settled here. A restored prefix that
+		// rode along was not delivered, which stops acknowledgements for the session.
+		for (const auto BatchId : StoppedBatchIds)
+		{
+			CloseInFlightBatch(BatchId, 0);
+		}
+		bIsFlushing = false;
+	}
+
+	TArray<FFramedashEvent> Returned = TakeReturnedEvents();
+	if (Returned.Num() > 0)
+	{
+		Attempted += Returned.Num();
+		FFramedashAppendOutcome ReturnedOutcome;
+		if (AppendAndWait(Returned, true, ReturnedOutcome) && ReturnedOutcome.Accepted >= Returned.Num())
+		{
+			Persisted += Returned.Num();
+		}
+		else
+		{
+			ReturnToBuffer(MoveTemp(Returned));
+		}
+	}
+
+	if (Persisted > 0)
+	{
+		UE_LOG(LogFramedash, Log, TEXT("Persisted %d event(s) on entering background."), Persisted);
+	}
+	const int32 Unsaved = Attempted - Persisted;
+	if (Unsaved > 0 && Unsaved != BackgroundUnsavedReported)
+	{
+		UE_LOG(LogFramedash, Warning,
+			TEXT("Could not persist %d event(s) on entering background; they stay in memory."), Unsaved);
+	}
+	BackgroundUnsavedReported = Unsaved;
+	EstimatedPayloadBytes = FlushPolicy.IsValid() ? FlushPolicy->EstimatePayloadBytes(EventBuffer->Count()) : 0;
+}
+
+void UFramedashSubsystem::HandleApplicationHasReactivated()
+{
+	// Android also reactivates right after launch; a flush there would send the first events alone
+	// instead of at the regular triggers.
+	if (!bInitialized || !IsInGameThread() || !EventBuffer.IsValid() || !bBackgroundedSinceReactivation)
+	{
+		return;
+	}
+	bBackgroundedSinceReactivation = false;
+	BackgroundUnsavedReported = 0;
+	// Events kept in memory on backgrounding, persisted or refused by a full queue, would otherwise
+	// wait for the interval flush.
+	ReclaimReturnedEvents();
+	bReactivationFlushPending = bIsFlushing;
+	Flush();
+}
+
+TArray<FFramedashEvent> UFramedashSubsystem::TakeReturnedEvents()
+{
+	TArray<FFramedashEvent> Events;
+	if (ReturnedEvents.IsValid())
+	{
+		FScopeLock Lock(&ReturnedEvents->CriticalSection);
+		Events = MoveTemp(ReturnedEvents->Events);
+		ReturnedEvents->Events.Reset();
+	}
+	return Events;
+}
+
+void UFramedashSubsystem::ReturnToBuffer(TArray<FFramedashEvent>&& Events)
+{
+	if (Events.Num() == 0 || !ReturnedEvents.IsValid())
+	{
+		return;
+	}
+	{
+		FScopeLock Lock(&ReturnedEvents->CriticalSection);
+		ReturnedEvents->Events.Append(MoveTemp(Events));
+	}
+	ReclaimReturnedEvents();
+}
+
+void UFramedashSubsystem::ReclaimReturnedEvents()
+{
+	if (!ReturnedEvents.IsValid() || !EventBuffer.IsValid())
+	{
+		return;
+	}
+	FScopeLock Lock(&ReturnedEvents->CriticalSection);
+	TArray<FFramedashEvent>& Pending = ReturnedEvents->Events;
+	if (Pending.Num() == 0)
+	{
+		return;
+	}
+	// Returned events are already owned and unsent, as is everything in the buffer, so they wait
+	// here for free space rather than evict buffered events; Tick retries every frame.
+	int32 Reclaimed = 0;
+	for (; Reclaimed < Pending.Num(); ++Reclaimed)
+	{
+		if (!EventBuffer->TryEnqueuePreservingOldest(MoveTemp(Pending[Reclaimed])))
+		{
+			break;
+		}
+	}
+	Pending.RemoveAt(0, Reclaimed, FRAMEDASH_ALLOW_SHRINKING_NO);
+	if (FlushPolicy.IsValid())
+	{
+		EstimatedPayloadBytes += FlushPolicy->EstimatePayloadBytes(Reclaimed);
+	}
+}
+
+bool UFramedashSubsystem::HasUnsettledPersistence()
+{
+	if (!ReturnedEvents.IsValid())
+	{
+		return false;
+	}
+	FScopeLock Lock(&ReturnedEvents->CriticalSection);
+	return ReturnedEvents->Events.Num() > 0 || ReturnedEvents->PendingAppends.load() > 0;
+}
+
+void UFramedashSubsystem::SubmitRewriteIfDiverged()
+{
+	if (PersistenceProvider.IsValid() && PersistenceQueue)
+	{
+		TSharedPtr<IPersistenceProvider, ESPMode::ThreadSafe> Provider = PersistenceProvider;
+		PersistenceQueue->Submit([Provider]()
+		{
+			Provider->RewriteIfDiverged();
+		});
 	}
 }

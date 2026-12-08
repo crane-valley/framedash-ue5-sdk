@@ -15,10 +15,10 @@ public:
 	UFramedashEditorSettings();
 
 	/** Read-only API key carrying analytics:read; leave empty to use FRAMEDASH_ANALYTICS_API_KEY without persistence. */
-	UPROPERTY(Config, EditAnywhere, Category="Authentication", meta=(DisplayName="Read API Key (Optional)"))
+	UPROPERTY(Config, EditAnywhere, Category="Authentication", meta=(DisplayName="Read API Key (Optional)", PasswordField=true))
 	FString ReadApiKey;
 
-	/** Framedash application base URL used by the editor REST client. */
+	/** Framedash application base URL used by the editor REST client. The FRAMEDASH_API_BASE_URL environment variable overrides it. */
 	UPROPERTY(Config, EditAnywhere, Category="Connection", meta=(DisplayName="API Base URL"))
 	FString ApiBaseUrl;
 

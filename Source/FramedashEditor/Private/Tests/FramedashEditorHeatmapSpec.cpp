@@ -6,6 +6,7 @@
 
 #include "Misc/AutomationTest.h"
 
+#include "Editor.h"
 #include "FramedashEditor.h"
 #include "FramedashEditorEndpointSecurity.h"
 #include "FramedashEditorHeatmapComponent.h"
@@ -113,6 +114,30 @@ void FFramedashEditorHeatmapSpec::Define()
 				TEXT("configured key wins"),
 				FramedashEditor::ResolveReadApiKey(TEXT(" configured-key "), TEXT("environment-key")),
 				FString(TEXT("configured-key")));
+		});
+
+		It("sends an environment key only to the default origin or an environment base URL", [this]()
+		{
+			const FramedashEditor::FRequestTarget DefaultOrigin = FramedashEditor::ResolveRequestTarget(
+				"", "environment-key", "https://app.framedash.dev/", "");
+			TestTrue(TEXT("default origin receives the environment key"),
+				DefaultOrigin.ApiKey == "environment-key" && !DefaultOrigin.bEnvironmentKeyRefused);
+
+			const FramedashEditor::FRequestTarget SettingsHost = FramedashEditor::ResolveRequestTarget(
+				"", "environment-key", "https://app.framedash.dev.evil.example", "");
+			TestTrue(TEXT("a settings base URL does not receive the environment key"),
+				SettingsHost.ApiKey.empty() && SettingsHost.bEnvironmentKeyRefused);
+
+			const FramedashEditor::FRequestTarget EnvironmentHost = FramedashEditor::ResolveRequestTarget(
+				"", "environment-key", "https://ignored.example", "https://self-hosted.example");
+			TestTrue(TEXT("an environment base URL receives the environment key"),
+				EnvironmentHost.ApiKey == "environment-key" &&
+				EnvironmentHost.BaseUrl == "https://self-hosted.example");
+
+			const FramedashEditor::FRequestTarget TypedKey = FramedashEditor::ResolveRequestTarget(
+				"typed-key", "environment-key", "https://self-hosted.example", "");
+			TestTrue(TEXT("a typed key follows the configured base URL"),
+				TypedKey.ApiKey == "typed-key" && !TypedKey.bEnvironmentKeyRefused);
 		});
 
 		It("uses the process environment value when no key is configured", [this]()
@@ -224,6 +249,40 @@ void FFramedashEditorHeatmapSpec::Define()
 				TestEqual(TEXT("quoted weight parsed"), Cells[0].Weight, 8.0);
 				TestEqual(TEXT("quoted event count parsed"), Cells[0].EventCount, 8.0);
 			}
+		});
+
+		It("drops cells beyond the cell cap or outside the world bound", [this]()
+		{
+			FramedashEditor::FMapInfo Map;
+			Map.WorldMinX = -1000.0;
+			Map.WorldMinY = -1000.0;
+			Map.WorldMaxX = 1000.0;
+			Map.WorldMaxY = 1000.0;
+
+			TArray<FramedashEditor::FHeatmapCell> Cells;
+			Cells.AddDefaulted_GetRef().X = 10.0;
+			Cells.AddDefaulted_GetRef().X = 1.0e300;
+			Cells.AddDefaulted_GetRef().Z = -1.0e300;
+			Cells.AddDefaulted_GetRef().X = 20.0;
+			TestEqual(TEXT("out-of-bound cells are dropped"),
+				FramedashEditor::RemoveUnrenderableHeatmapCells(Cells, Map, 25.0), 2);
+			if (TestEqual(TEXT("two in-bound cells remain"), Cells.Num(), 2))
+			{
+				TestEqual(TEXT("first kept cell"), Cells[0].X, 10.0);
+				TestEqual(TEXT("second kept cell"), Cells[1].X, 20.0);
+			}
+
+			TArray<FramedashEditor::FHeatmapCell> Many;
+			Many.AddDefaulted(10025);
+			TestEqual(TEXT("cells over the cap are dropped"),
+				FramedashEditor::RemoveUnrenderableHeatmapCells(Many, Map, 25.0), 25);
+			TestEqual(TEXT("the cap is 10,000 cells"), Many.Num(), 10000);
+
+			Map.WorldMaxX = -1.0e300;
+			TArray<FramedashEditor::FHeatmapCell> Pushed;
+			Pushed.AddDefaulted();
+			TestEqual(TEXT("a box pushed out of bounds by the map is dropped"),
+				FramedashEditor::RemoveUnrenderableHeatmapCells(Pushed, Map, 25.0), 1);
 		});
 
 		It("extracts RFC 9457 detail then falls back to title", [this]()
@@ -438,7 +497,7 @@ void FFramedashEditorHeatmapSpec::Define()
 		It("batches representative multi-height cells without changing cell or color semantics", [this]()
 		{
 			TArray<FramedashEditor::FHeatmapSceneCell> SceneCells;
-			const TStaticArray<double, 3> Weights = {1.0, 0.0, 0.5};
+			const double Weights[] = {1.0, 0.0, 0.5};
 			for (int32 CellIndex = 0; CellIndex < 3; ++CellIndex)
 			{
 				FramedashEditor::FHeatmapSceneCell& SceneCell =
@@ -555,6 +614,33 @@ void FFramedashEditorHeatmapSpec::Define()
 			TestNull(
 				TEXT("cleared overlay releases the scene component"),
 				Overlay.GetRenderComponentForTesting());
+		});
+
+		It("keeps loaded data across a map rebuild and clears it for a new map", [this]()
+		{
+			FramedashEditor::FMapInfo Map;
+			Map.MapId = TEXT("arena");
+			Map.WorldMaxX = 100.0;
+			Map.WorldMaxY = 100.0;
+			TArray<FramedashEditor::FHeatmapCell> Cells;
+			FramedashEditor::FHeatmapCell& Cell = Cells.AddDefaulted_GetRef();
+			Cell.X = 12.5;
+			Cell.Y = 12.5;
+
+			FFramedashEditorHeatmapOverlay Overlay;
+			Overlay.SetData(Map, Cells, 25.0);
+			const uint64 LoadedDataRevision = Overlay.GetDataRevision();
+			FBox Bounds;
+
+			FEditorDelegates::MapChange.Broadcast(MapChangeEventFlags::MapRebuild);
+			TestTrue(TEXT("a geometry rebuild keeps loaded data"), Overlay.GetWorldBounds(Bounds));
+			TestTrue(
+				TEXT("a geometry rebuild keeps in-flight responses current"),
+				Overlay.IsDataRevisionCurrent(LoadedDataRevision));
+
+			FEditorDelegates::MapChange.Broadcast(MapChangeEventFlags::NewMap);
+			TestFalse(TEXT("a new map clears loaded data"), Overlay.GetWorldBounds(Bounds));
+			TestTrue(TEXT("a new map clears the displayed map"), Overlay.GetActiveMapId().IsEmpty());
 		});
 
 		It("invalidates loaded data when query settings change without a panel", [this]()

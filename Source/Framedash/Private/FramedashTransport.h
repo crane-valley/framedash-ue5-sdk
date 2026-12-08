@@ -3,9 +3,12 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "FramedashSendStop.h"
 #include "FramedashTypes.h"
 
 #include <atomic>
+
+class IHttpRequest;
 
 using FFramedashBatchFailureHandler = TFunction<void(TArray<FFramedashEvent>&&, int32)>;
 using FFramedashBatchClosedHandler = TFunction<void(int32)>;
@@ -22,7 +25,10 @@ using FFramedashBatchDroppedHandler = TFunction<void(int32 DroppedCount)>;
 
 #if FRAMEDASH_WITH_DIRECT_SOCKET_TLS
 struct FFramedashPlanCache;
-class ISslCertificateManager;
+namespace FramedashDirectSocket
+{
+	class FTlsClientContext;
+}
 #endif
 
 /**
@@ -53,6 +59,13 @@ public:
 
 	void DrainCompletedRequests();
 
+	// Game thread only. The caller must already own every batch sent so far: those sends never
+	// report again.
+	void StopSending();
+
+	const FString& GetEndpointUrl() const { return EndpointUrl; }
+	const FString& GetApiKey() const { return ApiKey; }
+
 #if WITH_DEV_AUTOMATION_TESTS && FRAMEDASH_WITH_AUTOMATION_SPECS
 	// The dead-loopback spec cannot assert delivery, so these counters prove that the
 	// async outbound path registers with and is applied by the isolated queue.
@@ -82,6 +95,19 @@ public:
 	bool IsEndpointSecure() const { return bEndpointSecure; }
 
 private:
+	using FStopToken = Framedash::FSendStopSource::FToken;
+
+	void SendBatchUntilStopped(
+		FStopToken StopToken,
+		TArray<FFramedashEvent> Events,
+		FFramedashBatchFailureHandler OnTransientFailure,
+		FFramedashBatchClosedHandler OnClosed,
+		FFramedashBatchDroppedHandler OnDropped,
+		bool bSynchronous,
+		double DeadlineSeconds);
+
+	void CancelOutstandingRequests();
+
 	static bool SerializeToProtobuf(const TArray<FFramedashEvent>& Events, TArray<uint8>& OutBytes);
 
 	static bool CompressGzip(const TArray<uint8>& InData, TArray<uint8>& OutCompressed);
@@ -94,6 +120,7 @@ private:
 	 * failed at the transport level toggles family on the next attempt.
 	 */
 	void SendHttpRequest(
+		FStopToken StopToken,
 		TSharedRef<TArray<uint8>, ESPMode::ThreadSafe> Payload,
 		TSharedRef<TArray<FFramedashEvent>, ESPMode::ThreadSafe> Events,
 		int32 RetryCount,
@@ -105,6 +132,7 @@ private:
 		FFramedashBatchDroppedHandler OnDropped = FFramedashBatchDroppedHandler());
 
 	void HandleResponseOutcome(
+		FStopToken StopToken,
 		int32 StatusCode,
 		const FString& ResponseSnippet,
 		bool bHasResponse,
@@ -126,6 +154,7 @@ private:
 	bool EnsureSslReady();
 
 	void StartDirectSocketFallback(
+		FStopToken StopToken,
 		TSharedRef<TArray<uint8>, ESPMode::ThreadSafe> Payload,
 		TSharedRef<TArray<FFramedashEvent>, ESPMode::ThreadSafe> Events,
 		int32 RetryCount,
@@ -147,6 +176,7 @@ private:
 	 * post-compression check, and 413 reactive split.
 	 */
 	void SplitBatchAndResend(
+		FStopToken StopToken,
 		TArray<FFramedashEvent> Events,
 		FFramedashBatchFailureHandler OnTransientFailure,
 		FFramedashBatchClosedHandler OnClosed,
@@ -179,6 +209,9 @@ private:
 		FString EffectiveUrl;
 
 		TFunction<void(FPendingCompletion&)> Continue;
+
+		// Weak: the request's completion delegate holds this entry, so a strong ref is a cycle.
+		TWeakPtr<IHttpRequest, ESPMode::ThreadSafe> Request;
 	};
 
 	FString EndpointUrl;
@@ -213,15 +246,16 @@ private:
 	bool bSslReady = false;
 
 	/**
-	 * Engine SSL certificate manager (trust roots), valid once bSslReady.
-	 * Module-owned; safe to use from background fallback tasks after the
-	 * game-thread load in EnsureSslReady. The matching ShutdownSsl for the
+	 * TLS client context holding the engine trust roots, valid once bSslReady.
+	 * Built on the game thread in EnsureSslReady and shared with each fallback
+	 * task, so a task never touches the SSL module's certificate manager, which
+	 * is destroyed with that module at exit. The matching ShutdownSsl for the
 	 * InitializeSsl call is deliberately never made: a background task may
 	 * still be inside OpenSSL when this transport is destroyed, and tearing
 	 * global SSL state down under it would risk a crash for telemetry's
 	 * sake (the InitializeSsl refcount stays +1).
 	 */
-	ISslCertificateManager* CertificateManager = nullptr;
+	TSharedPtr<FramedashDirectSocket::FTlsClientContext, ESPMode::ThreadSafe> TlsContext;
 
 	/**
 	 * Shared resolve/plan cache for the fallback (see FFramedashPlanCache).
@@ -236,4 +270,7 @@ private:
 	 * and thread-safe reference counting protect its two separate cross-thread lifetimes.
 	 */
 	TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe> AliveFlag;
+
+	// The source is touched only on the game thread; its tokens are shared with workers.
+	Framedash::FSendStopSource SendStop;
 };

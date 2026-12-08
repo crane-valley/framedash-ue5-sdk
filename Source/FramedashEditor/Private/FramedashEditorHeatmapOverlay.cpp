@@ -333,8 +333,14 @@ void FFramedashEditorHeatmapOverlay::OnSettingsObjectPropertyChanged(
 	}
 }
 
-void FFramedashEditorHeatmapOverlay::OnMapChanged(uint32)
+void FFramedashEditorHeatmapOverlay::OnMapChanged(uint32 MapChangeFlags)
 {
+	// RebuildMap broadcasts MapRebuild for Build Geometry and BSP edits within the same level.
+	if ((MapChangeFlags &
+		(MapChangeEventFlags::NewMap | MapChangeEventFlags::WorldTornDown)) == 0)
+	{
+		return;
+	}
 	ClearData();
 }
 

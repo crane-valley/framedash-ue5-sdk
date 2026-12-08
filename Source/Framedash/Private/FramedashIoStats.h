@@ -161,7 +161,7 @@ namespace Framedash
 	}
 
 	// Per-thread read-metering suppression depth. The SDK's OWN offline-queue
-	// persistence (Project/Saved/Framedash/offline-queue.json) is read through the
+	// persistence (Project/Saved/Framedash/offline-queue-<hash>.json) is read through the
 	// same IPlatformFile wrapper that meters game reads; without this, restoring or
 	// maintaining that queue would be reported as io.read_* -- a false disk-IO
 	// spike exactly in sessions recovering telemetry. The persistence code brackets

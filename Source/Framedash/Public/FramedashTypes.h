@@ -83,6 +83,7 @@ namespace FramedashConstants
 	constexpr int32 MaxMapIdLength = 128;
 	constexpr int32 MaxBuildIdLength = 128;
 	constexpr int32 MaxPlayerIdLength = 128;
+	constexpr int32 MaxSessionIdLength = 64;
 	constexpr int32 MaxAttributeKeyLength = 64;
 	constexpr int32 MaxAttributeValueLength = 512;
 	// Metric keys share the attribute-key cap server-side (validation.ts checks
@@ -107,5 +108,5 @@ namespace FramedashConstants
 }
 
 // String constants outside namespace to avoid UHT parsing issues with inline variables
-#define FRAMEDASH_SDK_VERSION TEXT("0.1.15")
+#define FRAMEDASH_SDK_VERSION TEXT("0.1.16")
 #define FRAMEDASH_SDK_NAME TEXT("ue5")

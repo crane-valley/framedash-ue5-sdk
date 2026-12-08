@@ -17,9 +17,10 @@
 // whatsoever. Do NOT weaken the verify mode or add a verify callback that
 // returns success -- the default validation IS the design.
 //
-// Everything here is blocking I/O intended for a background thread (the
-// transport launches it on the same task infrastructure as serialization);
-// nothing may run on the game thread. All failures collapse to status 0 --
+// AcquirePlan and PostBlocking are blocking I/O intended for a background
+// thread (the transport launches them on the same task infrastructure as
+// serialization) and must not run on the game thread; CreateTlsClientContext
+// is the one game-thread call. All failures collapse to status 0 --
 // the same contract as a failed IHttpRequest -- and nothing throws (fail-safe
 // SDK). This file is deliberately THIN: the testable logic (endpoint
 // qualification, attempt ordering, family toggle, request head, status-line
@@ -35,9 +36,11 @@
 
 #include "FramedashAddressPlanner.h"
 
+#include <atomic>
 #include <string>
 
 class ISslCertificateManager;
+struct ssl_ctx_st;
 
 /**
  * Thread-safe, shared cache of the resolved delivery plan. Owned via
@@ -66,6 +69,30 @@ struct FFramedashPlanCache
 namespace FramedashDirectSocket
 {
 	/**
+	 * The OpenSSL client context the fallback tasks handshake with. The certificate manager
+	 * belongs to the SSL module, which is torn down at exit while a fallback task can still
+	 * be waiting on DNS or a connect, so its trust roots are copied into this context once
+	 * on the game thread and the tasks share the context instead of the manager.
+	 */
+	class FTlsClientContext
+	{
+	public:
+		explicit FTlsClientContext(ssl_ctx_st* InContext) : Context(InContext) {}
+		~FTlsClientContext();
+		FTlsClientContext(const FTlsClientContext&) = delete;
+		FTlsClientContext& operator=(const FTlsClientContext&) = delete;
+
+		ssl_ctx_st* Get() const { return Context; }
+
+	private:
+		ssl_ctx_st* Context;
+	};
+
+	/** Game thread only. */
+	TSharedPtr<FTlsClientContext, ESPMode::ThreadSafe> CreateTlsClientContext(
+		ISslCertificateManager& CertificateManager);
+
+	/**
 	 * A slow resolver keeps running detached and writes the cache on completion, so it can never
 	 * wedge the flush pipeline (the caller proceeds as status 0 and a later attempt reads the
 	 * completed cache). Returns null when the fallback must not engage (passthrough endpoint,
@@ -90,7 +117,8 @@ namespace FramedashDirectSocket
 		const std::string& Head,
 		const TArray<uint8>& Payload,
 		double TimeoutSeconds,
-		ISslCertificateManager& CertificateManager);
+		const FTlsClientContext& TlsContext,
+		const std::atomic<bool>& Discarded);
 }
 
 #endif

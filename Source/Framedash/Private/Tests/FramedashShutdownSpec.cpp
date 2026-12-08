@@ -24,16 +24,34 @@
 
 // In-engine coverage for the UFramedashSubsystem shutdown/durability contract. The
 // engine-independent GoogleTest harness (sdks/ue5/Tests) cannot reach this path:
-// ShutdownTelemetry / PersistInFlightBatches / WaitForFailurePersistenceTasks and the
+// ShutdownTelemetry / TakeUnpersistedEvents / the serialized persistence queue and the
 // offline-queue restore in InitializeInternal are all UE-type-coupled (FString, TArray,
-// TFuture, and the file-backed FFilePersistence). Per the PLANS guardrail the event
+// and the file-backed FFilePersistence). Per the PLANS guardrail the event
 // buffer and transport must NOT be extracted to pure C++, so their teardown contract is
 // exercised here through the public subsystem API against a real on-disk offline queue.
 
 namespace
 {
-	// Count queued events by name so a test can assert exactly which events reached the
-	// persisted offline queue without depending on their order in the file.
+	FFilePersistence ShutdownSpecQueue()
+	{
+		return FFilePersistence(FFilePersistence::QueueFilePathFor(
+			TEXT("http://127.0.0.1:1"), TEXT("dummy-key")));
+	}
+
+	void ClearShutdownSpecQueueFiles()
+	{
+		ShutdownSpecQueue().Clear();
+		FFilePersistence(FFilePersistence::LegacyQueueFilePath()).Clear();
+	}
+
+	FFramedashEvent MakeShutdownSpecEvent(const TCHAR* Name)
+	{
+		FFramedashEvent Event;
+		Event.EventName = Name;
+		Event.SessionId = TEXT("spec-session");
+		return Event;
+	}
+
 	int32 CountEventsByName(const TArray<FFramedashEvent>& Events, const TCHAR* Name)
 	{
 		int32 Total = 0;
@@ -91,13 +109,12 @@ void FFramedashShutdownDurabilitySpec::Define()
 		Settings->bCaptureCameraRotation = false;
 		Settings->bTrackDiskIo = false;
 
-		// Start every test from an empty queue file so counts are absolute.
-		FFilePersistence().Clear();
+		ClearShutdownSpecQueueFiles();
 	});
 
 	AfterEach([this]()
 	{
-		FFilePersistence().Clear();
+		ClearShutdownSpecQueueFiles();
 
 		UFramedashSettings* Settings = GetMutableDefault<UFramedashSettings>();
 		Settings->bAutoInitialize = bSavedAutoInitialize;
@@ -128,7 +145,7 @@ void FFramedashShutdownDurabilitySpec::Define()
 			Subsystem->Track(TEXT("buffered_event_b"));
 			Subsystem->Deinitialize();
 
-			const TArray<FFramedashEvent> Persisted = FFilePersistence().Load();
+			const TArray<FFramedashEvent> Persisted = ShutdownSpecQueue().Load();
 			TestEqual(TEXT("buffered_event_a persisted"), CountEventsByName(Persisted, TEXT("buffered_event_a")), 1);
 			TestEqual(TEXT("buffered_event_b persisted"), CountEventsByName(Persisted, TEXT("buffered_event_b")), 1);
 			TestEqual(TEXT("session_start persisted"), CountEventsByName(Persisted, TEXT("session_start")), 1);
@@ -147,13 +164,13 @@ void FFramedashShutdownDurabilitySpec::Define()
 			// batch is recorded as in-flight synchronously inside Flush(), while the send
 			// itself is dispatched to a background task plus a game-thread AsyncTask that
 			// cannot run before this synchronous test body returns. At Deinitialize the
-			// batch is therefore still open and must be drained by PersistInFlightBatches.
+			// batch is therefore still open and must be drained by TakeUnpersistedEvents.
 			Subsystem->InitializeTelemetry(TEXT("dummy-key"), TEXT("http://127.0.0.1:1"), TEXT("test-build"), TEXT(""));
 			Subsystem->Track(TEXT("inflight_event"));
 			Subsystem->Flush();
 			Subsystem->Deinitialize();
 
-			const TArray<FFramedashEvent> Persisted = FFilePersistence().Load();
+			const TArray<FFramedashEvent> Persisted = ShutdownSpecQueue().Load();
 			TestEqual(TEXT("inflight_event persisted"), CountEventsByName(Persisted, TEXT("inflight_event")), 1);
 			TestEqual(TEXT("session_start persisted"), CountEventsByName(Persisted, TEXT("session_start")), 1);
 
@@ -173,7 +190,7 @@ void FFramedashShutdownDurabilitySpec::Define()
 				Event.TimestampUs = 1000 + Index;
 				Seed.Add(MoveTemp(Event));
 			}
-			TestTrue(TEXT("seed written to disk"), FFilePersistence().Save(Seed));
+			TestTrue(TEXT("seed written to disk"), ShutdownSpecQueue().Save(Seed));
 
 			UFramedashSubsystem* Subsystem = MakeSubsystem();
 			Subsystem->AddToRoot();
@@ -184,12 +201,132 @@ void FFramedashShutdownDurabilitySpec::Define()
 			// queue file, so only the fresh session_start event should be appended.
 			Subsystem->Deinitialize();
 
-			const TArray<FFramedashEvent> Persisted = FFilePersistence().Load();
+			const TArray<FFramedashEvent> Persisted = ShutdownSpecQueue().Load();
 			TestEqual(TEXT("restored events remain single-copy"),
 				CountEventsByName(Persisted, TEXT("restored_event")), 3);
 			TestEqual(TEXT("session_start persisted"), CountEventsByName(Persisted, TEXT("session_start")), 1);
 
 			Subsystem->RemoveFromRoot();
+		});
+
+		It("adopts the legacy unpartitioned queue once and keeps other partitions apart", [this]()
+		{
+			GetMutableDefault<UFramedashSettings>()->bEnableOfflineQueue = true;
+
+			FFramedashEvent LegacyEvent;
+			LegacyEvent.EventName = TEXT("legacy_event");
+			LegacyEvent.SessionId = TEXT("legacy-session");
+			FFilePersistence LegacyQueue(FFilePersistence::LegacyQueueFilePath());
+			TestTrue(TEXT("legacy seed written"), LegacyQueue.Save({ LegacyEvent }));
+
+			FFilePersistence OtherQueue(FFilePersistence::QueueFilePathFor(
+				TEXT("http://127.0.0.1:1"), TEXT("other-key")));
+			FFramedashEvent OtherEvent;
+			OtherEvent.EventName = TEXT("other_partition_event");
+			OtherEvent.SessionId = TEXT("other-session");
+			TestTrue(TEXT("other partition seeded"), OtherQueue.Save({ OtherEvent }));
+
+			UFramedashSubsystem* Subsystem = MakeSubsystem();
+			Subsystem->AddToRoot();
+			Subsystem->InitializeTelemetry(TEXT("dummy-key"), TEXT("http://127.0.0.1:1"), TEXT("test-build"), TEXT(""));
+			Subsystem->Deinitialize();
+
+			const TArray<FFramedashEvent> Persisted = ShutdownSpecQueue().Load();
+			TestEqual(TEXT("legacy event adopted once"), CountEventsByName(Persisted, TEXT("legacy_event")), 1);
+			TestEqual(TEXT("other partition not restored here"),
+				CountEventsByName(Persisted, TEXT("other_partition_event")), 0);
+			TestEqual(TEXT("legacy file removed"), LegacyQueue.Load().Num(), 0);
+			TestEqual(TEXT("other partition untouched"), OtherQueue.Load().Num(), 1);
+
+			OtherQueue.Clear();
+			Subsystem->RemoveFromRoot();
+		});
+
+		It("leaves the legacy queue alone when the partition already exists", [this]()
+		{
+			GetMutableDefault<UFramedashSettings>()->bEnableOfflineQueue = true;
+
+			FFilePersistence LegacyQueue(FFilePersistence::LegacyQueueFilePath());
+			TestTrue(TEXT("legacy seeded"), LegacyQueue.Save({ MakeShutdownSpecEvent(TEXT("legacy_event")) }));
+			TestTrue(TEXT("own queue seeded"), ShutdownSpecQueue().Save({ MakeShutdownSpecEvent(TEXT("own_event")) }));
+
+			UFramedashSubsystem* Subsystem = MakeSubsystem();
+			Subsystem->AddToRoot();
+			Subsystem->InitializeTelemetry(TEXT("dummy-key"), TEXT("http://127.0.0.1:1"), TEXT("test-build"), TEXT(""));
+			Subsystem->Deinitialize();
+
+			const TArray<FFramedashEvent> Persisted = ShutdownSpecQueue().Load();
+			TestEqual(TEXT("legacy event not merged"), CountEventsByName(Persisted, TEXT("legacy_event")), 0);
+			TestEqual(TEXT("own event kept"), CountEventsByName(Persisted, TEXT("own_event")), 1);
+			TestEqual(TEXT("legacy file untouched"), LegacyQueue.Load().Num(), 1);
+
+			Subsystem->RemoveFromRoot();
+		});
+
+		It("re-clamps restored events and restores at most the queue cap", [this]()
+		{
+			TArray<FFramedashEvent> Written;
+			for (int32 Index = 0; Index < FramedashConstants::MaxPersistedEvents + 5; ++Index)
+			{
+				FFramedashEvent& Event = Written.Add_GetRef(MakeShutdownSpecEvent(TEXT("restored_event")));
+				Event.MapId = FString::ChrN(300, TEXT('m'));
+				Event.Position = FVector(2.0e9, 0.0, 0.0);
+				Event.Fps = 5000.0f;
+				Event.FrameTimeMs = -1.0f;
+				Event.MemoryUsedBytes = -5;
+				Event.Attributes.Add(FString::ChrN(100, TEXT('k')), FString::ChrN(600, TEXT('v')));
+				Event.Metrics.Add(FString::ChrN(100, TEXT('q')), 1.0);
+			}
+			TestTrue(TEXT("unclamped events written"), ShutdownSpecQueue().Save(Written));
+
+			TArray<FFramedashEvent> Restored;
+			TestTrue(TEXT("queue read"), ShutdownSpecQueue().TryLoad(Restored));
+			TestEqual(TEXT("restored count capped"), Restored.Num(), FramedashConstants::MaxPersistedEvents);
+			if (Restored.Num() > 0)
+			{
+				const FFramedashEvent& Event = Restored[0];
+				TestEqual(TEXT("map id clamped"), Event.MapId.Len(), FramedashConstants::MaxMapIdLength);
+				TestEqual(TEXT("position clamped"), Event.Position.X, 1.0e9);
+				TestEqual(TEXT("fps clamped"), Event.Fps, 1000.0f);
+				TestEqual(TEXT("frame time clamped"), Event.FrameTimeMs, 0.0f);
+				TestEqual(TEXT("memory clamped"), Event.MemoryUsedBytes, static_cast<int64>(0));
+				TestEqual(TEXT("one attribute kept"), Event.Attributes.Num(), 1);
+				for (const auto& Pair : Event.Attributes)
+				{
+					TestEqual(TEXT("attribute key clamped"), Pair.Key.Len(), FramedashConstants::MaxAttributeKeyLength);
+					TestEqual(TEXT("attribute value clamped"), Pair.Value.Len(), FramedashConstants::MaxAttributeValueLength);
+				}
+				for (const auto& Pair : Event.Metrics)
+				{
+					TestEqual(TEXT("metric key clamped"), Pair.Key.Len(), FramedashConstants::MaxMetricKeyLength);
+				}
+			}
+		});
+
+		It("runs a second instance on the same partition without offline persistence", [this]()
+		{
+			GetMutableDefault<UFramedashSettings>()->bEnableOfflineQueue = true;
+
+			UFramedashSubsystem* Owner = MakeSubsystem();
+			Owner->AddToRoot();
+			Owner->InitializeTelemetry(TEXT("dummy-key"), TEXT("http://127.0.0.1:1"), TEXT("test-build"), TEXT(""));
+
+			UFramedashSubsystem* Second = MakeSubsystem();
+			Second->AddToRoot();
+			Second->InitializeTelemetry(TEXT("dummy-key"), TEXT("http://127.0.0.1:1"), TEXT("test-build"), TEXT(""));
+			Second->Track(TEXT("second_instance_event"));
+			Second->Deinitialize();
+
+			TestEqual(TEXT("second instance persisted nothing"),
+				CountEventsByName(ShutdownSpecQueue().Load(), TEXT("second_instance_event")), 0);
+
+			Owner->Track(TEXT("owner_event"));
+			Owner->Deinitialize();
+			TestEqual(TEXT("owner still persists"),
+				CountEventsByName(ShutdownSpecQueue().Load(), TEXT("owner_event")), 1);
+
+			Second->RemoveFromRoot();
+			Owner->RemoveFromRoot();
 		});
 	});
 
@@ -208,7 +345,7 @@ void FFramedashShutdownDurabilitySpec::Define()
 			Subsystem->Deinitialize();
 
 			TestFalse(TEXT("subsystem is no longer initialized"), Subsystem->IsInitialized());
-			const TArray<FFramedashEvent> Persisted = FFilePersistence().Load();
+			const TArray<FFramedashEvent> Persisted = ShutdownSpecQueue().Load();
 			TestEqual(TEXT("nothing persisted when the offline queue is disabled"), Persisted.Num(), 0);
 
 			Subsystem->RemoveFromRoot();
