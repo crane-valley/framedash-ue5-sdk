@@ -94,7 +94,8 @@ namespace
 			Address->SetIp(TEXT("127.0.0.1"), bValidIp);
 			Address->SetPort(0);
 			Listener = Sockets->CreateSocket(NAME_Stream, TEXT("FramedashSendStopSpecListener"), false);
-			if (Listener == nullptr || !bValidIp || !Listener->Bind(*Address) || !Listener->Listen(8))
+			// A full queue splits into 16 concurrent requests before the listener thread gets to accept them.
+			if (Listener == nullptr || !bValidIp || !Listener->Bind(*Address) || !Listener->Listen(32))
 			{
 				return false;
 			}
