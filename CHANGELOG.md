@@ -6,6 +6,12 @@ follows [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-13
+
+### Added
+
+- UE 5.9 support for the Win64 editor and the Win64 and Android release builds.
+
 ## [0.1.16] - 2026-12-07
 
 ### Added

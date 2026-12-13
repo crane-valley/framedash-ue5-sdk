@@ -10,7 +10,9 @@ Unreal Engine 5 plugin for collecting game telemetry and sending it to the Frame
 
 ## Requirements
 
-- Unreal Engine 5.3 or newer. This is a source plugin that compiles against the Unreal Engine version of your project. Release zips are published per engine version (`-ue5.3` ... `-ue5.8`) with `EngineVersion` pinned and prebuilt Win64 editor binaries -- install the zip matching your engine. Building from the repository source instead works on any supported 5.x (the source descriptor does not pin `EngineVersion`). The release workflow builds the plugin for Win64 and Android on UE 5.3, 5.4, 5.5, 5.6, 5.7, and 5.8 for every release tag. Pull-request CI builds a sample: UE 5.3 (Win64 only) and UE 5.6, 5.7, and 5.8 (Win64 and Android). Note: the credential-leaking cross-origin redirect detection in the transport requires `IHttpBase::GetEffectiveURL` (UE 5.4+); on UE 5.3 that one defense is compiled out, and the rest of the SDK is unaffected.
+- Unreal Engine 5.3 through 5.9. Install the release zip matching your engine version. Each zip pins `EngineVersion` and includes prebuilt Win64 editor binaries. If a release has no zip for your version, build from source with your project's engine. The source descriptor leaves `EngineVersion` unpinned.
+- Release builds cover Win64 and Android on all seven versions. Pull requests sample 5.3 on Win64 and 5.6, 5.8 and 5.9 on Win64 and Android.
+- The credential-leaking cross-origin redirect detection in the transport requires `IHttpBase::GetEffectiveURL` (UE 5.4+); on UE 5.3 that one defense is compiled out, and the rest of the SDK is unaffected.
 
 ## Structure
 
