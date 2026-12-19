@@ -143,6 +143,11 @@ void UFramedashSubsystem::InitializeTelemetry(const FString& ApiKey, const FStri
 
 void UFramedashSubsystem::SetPlayerId(const FString& PlayerId)
 {
+	if (!IsInGameThread())
+	{
+		ensureMsgf(false, TEXT("SetPlayerId must be called from the game thread; off-thread call ignored."));
+		return;
+	}
 	if (!bInitialized)
 	{
 		UE_LOG(LogFramedash, Warning, TEXT("SDK not initialized. Call InitializeTelemetry() first."));
