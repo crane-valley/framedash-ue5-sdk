@@ -11,6 +11,7 @@
 #include <memory>
 #include "FramedashSubsystem.generated.h"
 
+struct FFramedashPerformanceRun;
 class FFramedashEventBuffer;
 class FFramedashTransport;
 class FFramedashSessionManager;
@@ -96,6 +97,18 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category="Framedash")
 	void EndAutomatedSession();
+
+	UFUNCTION(BlueprintCallable, Category="Framedash|Performance", meta=(ToolTip="Start one Win64 Development or Test run on the game thread. Supply a fresh lowercase UUID v4."))
+	bool BeginPerformanceRun(const FFramedashPerformanceRunOptions& Options);
+
+	UFUNCTION(BlueprintCallable, Category="Framedash|Performance", meta=(ToolTip="Start the run in the launch environment. The effective build ID must match FRAMEDASH_BUILD_ID."))
+	bool BeginPerformanceRunFromEnvironment(FString& OutRunId, int32 WarmupFrames = 120, int32 TargetFrames = 3600);
+
+	UFUNCTION(BlueprintPure, Category="Framedash|Performance", meta=(ToolTip="True when the run reached its target or was interrupted. Call EndPerformanceRun to close it."))
+	bool IsPerformanceRunWindowEnded() const;
+
+	UFUNCTION(BlueprintCallable, Category="Framedash|Performance", meta=(ToolTip="Close the run. True only for a complete result accepted into the local buffer. Delivery requires a separate flush."))
+	bool EndPerformanceRun(bool bCompleted = true);
 
 	/**
 	 * Track a custom telemetry event.
@@ -299,6 +312,10 @@ private:
 
 	// TPimplPtr type-erases the deleter at construction time, so forward-declared
 	// (incomplete) types work without C4150 on MSVC. No out-of-line destructor needed.
+	void TickPerformanceRun(double NowSeconds);
+	void InterruptPerformanceRun();
+	TPimplPtr<FFramedashPerformanceRun> PerformanceRun;
+	TSet<FGuid> PerformanceRunIds;
 	TPimplPtr<FFramedashEventBuffer> EventBuffer;
 	TPimplPtr<FFramedashTransport> Transport;
 	TPimplPtr<FFramedashSessionManager> SessionManager;

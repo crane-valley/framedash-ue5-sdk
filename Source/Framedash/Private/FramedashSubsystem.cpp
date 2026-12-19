@@ -148,6 +148,7 @@ void UFramedashSubsystem::SetPlayerId(const FString& PlayerId)
 		UE_LOG(LogFramedash, Warning, TEXT("SDK not initialized. Call InitializeTelemetry() first."));
 		return;
 	}
+	InterruptPerformanceRun();
 	SessionManager->SetPlayerId(PlayerId);
 }
 
@@ -172,6 +173,7 @@ void UFramedashSubsystem::BeginAutomatedSession(const FString& BuildId, const FS
 	// build id is supplied, else clear it back to the CachedBuildId fallback -- the same
 	// replace-don't-merge semantics as the ci.* attributes below, so no stale build_id
 	// leaks from a prior session.
+	InterruptPerformanceRun();
 	SessionBuildId = BuildId.IsEmpty() ? FString() : TruncateString(BuildId, FramedashConstants::MaxBuildIdLength);
 	// Replace any prior session attributes, value-clamped to the ingest cap here (once per
 	// session) so the per-event stamp in TrackWithData can copy them without re-truncating --
@@ -195,6 +197,7 @@ void UFramedashSubsystem::BeginAutomatedSessionFromEnvironment()
 
 void UFramedashSubsystem::EndAutomatedSession()
 {
+	InterruptPerformanceRun();
 	SessionAttributes.Reset();
 	// Drop the automated-session build_id override so post-session events carry
 	// CachedBuildId again and are not grouped under the candidate build.
@@ -377,6 +380,7 @@ void UFramedashSubsystem::InitializeInternal(const FString& ApiKey, const FStrin
 void UFramedashSubsystem::ShutdownTelemetry()
 {
 	if (!bInitialized) return;
+	if (PerformanceRun.IsValid()) EndPerformanceRun(false);
 
 	WaitForPersistence();
 	SubmitRewriteIfDiverged();
@@ -454,6 +458,8 @@ void UFramedashSubsystem::ShutdownTelemetry()
 
 void UFramedashSubsystem::DestroyComponents()
 {
+	PerformanceRun.Reset();
+	PerformanceRunIds.Empty();
 	FlushPolicy.Reset();
 	SamplingPolicy.Reset();
 	PerformanceCollector.Reset();
@@ -610,6 +616,7 @@ void UFramedashSubsystem::Tick(float  )
 	// stall or skew the 30s flush and 10s heartbeat. This mirrors the Godot SDK,
 	// which measures Time.GetTicksUsec() instead of the scaled _Process delta.
 	const double NowSeconds = FPlatformTime::Seconds();
+	if (PerformanceRun.IsValid()) TickPerformanceRun(NowSeconds);
 	// LastTickSeconds is seeded to now in InitializeInternal, so this is always a
 	// real elapsed delta -- no first-call branch needed.
 	// FMath::Max guards a non-monotonic clock (NowSeconds < LastTickSeconds): a

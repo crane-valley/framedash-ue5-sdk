@@ -89,6 +89,7 @@ void UFramedashSubsystem::Flush()
 			// The endpoint is not taking events, so a reactivation flush would only start another
 			// retry cycle; the regular triggers send the rest.
 			bReactivationFlushPending = false;
+			InterruptPerformanceRun();
 			PersistFailedEvents(MoveTemp(FailedEvents), BatchId, FailedEventOffset);
 		},
 		[this, BatchId](int32 DeliveredLeadingEventCount)
@@ -104,6 +105,7 @@ void UFramedashSubsystem::Flush()
 		[this](int32  )
 		{
 			bReactivationFlushPending = false;
+			InterruptPerformanceRun();
 			// The batch was permanently dropped WITHOUT delivery (endpoint insecure,
 			// serialize failure, cross-origin redirect, or a poison/non-retryable HTTP
 			// status such as a 401 invalid key). Both success and a poison-drop close with
@@ -469,6 +471,7 @@ void UFramedashSubsystem::HandleApplicationWillEnterBackground()
 	{
 		return;
 	}
+	InterruptPerformanceRun();
 	bBackgroundedSinceReactivation = true;
 	bReactivationFlushPending = false;
 	if (!bOfflineQueueEnabled)
