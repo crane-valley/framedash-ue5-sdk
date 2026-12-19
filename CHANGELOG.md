@@ -6,6 +6,13 @@ follows [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [0.1.18] - 2026-12-19
+
+### Added
+
+- Measure frame intervals in packaged Win64 Development and Test games from Blueprint or C++. The SDK aggregates subsystem tick intervals into a histogram and counts hitches after a configurable warmup.
+- Prepare baseline, repeat and candidate runs with the included PowerShell 7 launcher. Compare runs using a compatible Framedash server and CLI. Use the same build configuration and rendering interface for all three runs.
+
 ## [0.1.17] - 2026-12-13
 
 ### Added

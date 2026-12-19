@@ -27,6 +27,7 @@ bool FFramedashEventBuffer::TryEnqueuePreservingOldest(const FFramedashEvent& Ev
 	FScopeLock Lock(&CriticalSection);
 	if (CurrentCount == Capacity)
 	{
+		++LossGeneration;
 		return false;
 	}
 
@@ -35,11 +36,19 @@ bool FFramedashEventBuffer::TryEnqueuePreservingOldest(const FFramedashEvent& Ev
 	return true;
 }
 
-bool FFramedashEventBuffer::TryEnqueuePreservingOldest(FFramedashEvent&& Event)
+uint64 FFramedashEventBuffer::GetLossGeneration() const
 {
 	FScopeLock Lock(&CriticalSection);
+	return LossGeneration;
+}
+
+bool FFramedashEventBuffer::TryEnqueuePreservingOldest(FFramedashEvent&& Event, const uint64* ExpectedGeneration)
+{
+	FScopeLock Lock(&CriticalSection);
+	if (ExpectedGeneration && *ExpectedGeneration != LossGeneration) return false;
 	if (CurrentCount == Capacity)
 	{
+		++LossGeneration;
 		return false;
 	}
 
@@ -54,6 +63,7 @@ void FFramedashEventBuffer::AdvanceAfterWriteLocked()
 
 	if (CurrentCount == Capacity)
 	{
+		++LossGeneration;
 		Tail = (Tail + 1) % Capacity;
 	}
 	else

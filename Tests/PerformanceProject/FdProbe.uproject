@@ -1,0 +1,6 @@
+{
+	"FileVersion": 3,
+	"DisableEnginePluginsByDefault": true,
+	"Modules": [{ "Name": "FdProbe", "Type": "Runtime", "LoadingPhase": "Default" }],
+	"Plugins": [{ "Name": "Framedash", "Enabled": true }]
+}

@@ -14,6 +14,25 @@ Unreal Engine 5 plugin for collecting game telemetry and sending it to the Frame
 - Release builds cover Win64 and Android on all seven versions. Pull requests sample 5.3 on Win64 and 5.6, 5.8 and 5.9 on Win64 and Android.
 - The credential-leaking cross-origin redirect detection in the transport requires `IHttpBase::GetEffectiveURL` (UE 5.4+); on UE 5.3 that one defense is compiled out, and the rest of the SDK is unaffected.
 
+## Win64 frame comparison on installed Unreal Engine
+
+Choose a packaged **Development** game for an installed engine. Test remains supported for engines that can build that configuration. Use the GitHub ZIP for your UE minor version. Extract it to `Plugins/Framedash/Framedash.uplugin`, enable the plugin, restart the editor and package a Windows game. C++ modules using the API depend on `Framedash`. No engine source build is required for Development.
+
+1. Initialize the Game Instance subsystem once with a project write key, endpoint and real build ID. Confirm the project permits this telemetry. Exclude COPPA-enabled organizations. Keep the analytics read key off the game PC.
+2. In PowerShell 7 run the sample from the extracted plugin directory. Use the actual game build IDs and revisions. Replace the example labels with non-sensitive identifiers and fix power, graphics, input and camera settings.
+
+```powershell
+./Samples/PerformanceRuns/New-FramedashRunPlan.ps1 -Output ./trial.json -Baseline build-a -BaselineCommit abc123 -Candidate build-b -CandidateCommit def456 -Branch main -Scenario town -Hardware pc01 -Graphics dx12-high-60
+```
+
+3. At the start of the repeatable route on the game thread, after the viewport is ready, use **Begin Performance Run From Environment**. Save its output UUID on success. This node reads the plan variables once and checks the effective build ID. For a Blueprint project that sets the build ID from CI, use **Begin Automated Session From Environment** after initialization and before capture. Verify the actual executable matches the selected build. For manual control, **Begin Performance Run** still accepts an options struct and a fresh lowercase UUID v4.
+4. Poll **Is Performance Run Window Ended** while active. Close once with **End Performance Run**. For failure, cancellation or timeout use false. After measurement call **Flush Blocking** with 10000 ms at a safe pause point. Record both return values. A successful flush alone cannot confirm a complete run. The default window is 120 warm-up intervals and 3600 measured intervals. No capture starts automatically.
+5. To launch all three games, add `-BaselineExe 'D:/A/Game.exe' -CandidateExe 'D:/B/Game.exe'` to the plan command in step 2. Use a new output path for every attempt. To pass game switches, add e.g. `-GameArgsJson '["-windowed","-ResX=1920","-ResY=1080"]'`. Use only trusted local game executables and a dedicated session without analytics credentials. Keep keys out of arguments, labels and plans. The launcher supplies the seven metadata variables to each child in turn and removes `FRAMEDASH_API_KEY`. Initialize the write-only key securely in the game. If you omit both paths, the script only writes the three environments and prints the comparison command for your own runner.
+
+Exit the game after each route or let the test driver exit after flushing. Do not reuse a plan for another set. On the analysis machine run the printed `framedash run-diff` command with a matching CLI and server, project ID and `analytics:read` access within seven days. Check all three IDs and the configuration. Exit 0 indicates comparable evidence, 2 indicates inconclusive evidence and 1 indicates a command or API error.
+
+The method is `ue5-subsystem-tick-v1`. Keep Development and Test, different RHIs, different UE or SDK versions, and Unity runs separate. The SDK labels `Development/D3D12` and `Test/D3D12` independently. Editor/PIE, Shipping, Debug, DebugGame, dedicated servers, NullRHI and non-Windows targets cannot start these captures. Keep focus, world, time dilation, viewport size and identity stable. Development timings include its own engine instrumentation. Validate shipping performance separately.
+
 ## Structure
 
 ```

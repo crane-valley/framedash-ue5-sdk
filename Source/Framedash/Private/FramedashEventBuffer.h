@@ -15,7 +15,8 @@ public:
 
 	/** Add an event only when doing so will not overwrite the oldest entry. */
 	bool TryEnqueuePreservingOldest(const FFramedashEvent& Event);
-	bool TryEnqueuePreservingOldest(FFramedashEvent&& Event);
+	bool TryEnqueuePreservingOldest(FFramedashEvent&& Event, const uint64* ExpectedGeneration = nullptr);
+	uint64 GetLossGeneration() const;
 
 	TArray<FFramedashEvent> DequeueAll();
 
@@ -29,6 +30,7 @@ private:
 	int32 Head = 0;
 	int32 Tail = 0;
 	int32 CurrentCount = 0;
+	uint64 LossGeneration = 0;
 	mutable FCriticalSection CriticalSection;
 
 	void AdvanceAfterWriteLocked();

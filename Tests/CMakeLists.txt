@@ -58,6 +58,7 @@ add_executable(framedash_ue5_tests
 	OfflineQueueLimitsTests.cpp
 	OfflineQueueStateTests.cpp
 	PartitionClaimsTests.cpp
+	PerformanceRunTests.cpp
 	ProtobufSerializerTests.cpp
 	QueueDirectoryScanTests.cpp
 	QueuePartitionTests.cpp

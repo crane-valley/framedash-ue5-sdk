@@ -14,6 +14,36 @@ enum class EFramedashTelemetrySource : uint8
 	Automated = 2,
 };
 
+USTRUCT(BlueprintType)
+struct FRAMEDASH_API FFramedashPerformanceRunOptions
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Framedash|Performance")
+	FString RunId;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Framedash|Performance")
+	FString Scenario;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Framedash|Performance")
+	FString Hardware;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Framedash|Performance")
+	FString Graphics;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Framedash|Performance")
+	FString Commit;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Framedash|Performance")
+	FString Branch;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Framedash|Performance")
+	int32 WarmupFrames = 120;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Framedash|Performance")
+	int32 TargetFrames = 3600;
+};
+
 struct FFramedashEvent
 {
 	FString EventName;
@@ -108,5 +138,5 @@ namespace FramedashConstants
 }
 
 // String constants outside namespace to avoid UHT parsing issues with inline variables
-#define FRAMEDASH_SDK_VERSION TEXT("0.1.17")
+#define FRAMEDASH_SDK_VERSION TEXT("0.1.18")
 #define FRAMEDASH_SDK_NAME TEXT("ue5")
