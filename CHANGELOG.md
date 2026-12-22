@@ -6,6 +6,12 @@ follows [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [0.1.19] - 2026-12-23
+
+### Fixed
+
+- Packaging a C++ project that has the SDK source in its `Plugins` folder no longer fails with `Project contains multiple Game targets`. The engine's build tools found the `.Target.cs` files of the SDK's own test projects under `Tests/`. That folder now has a `.ubtignore` file, so the build tools skip it. The release zips do not contain `Tests/` and were not affected.
+
 ## [0.1.18] - 2026-12-19
 
 ### Added
