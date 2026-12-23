@@ -25,11 +25,25 @@ Choose a packaged **Development** game for an installed engine. Test remains sup
 ./Samples/PerformanceRuns/New-FramedashRunPlan.ps1 -Output ./trial.json -Baseline build-a -BaselineCommit abc123 -Candidate build-b -CandidateCommit def456 -Branch main -Scenario town -Hardware pc01 -Graphics dx12-high-60
 ```
 
-3. At the start of the repeatable route on the game thread, after the viewport is ready, use **Begin Performance Run From Environment**. Save its output UUID on success. This node reads the plan variables once and checks the effective build ID. For a Blueprint project that sets the build ID from CI, use **Begin Automated Session From Environment** after initialization and before capture. Verify the actual executable matches the selected build. For manual control, **Begin Performance Run** still accepts an options struct and a fresh lowercase UUID v4.
+3. At the start of the repeatable route on the game thread, after the viewport is ready, use **Begin Performance Run From Environment**. Save its output UUID on success. This node reads the plan variables once and checks the effective build ID. For a Blueprint project that sets the build ID from CI, use **Begin Automated Session From Environment** after initialization and before capture. Verify the actual executable matches the selected build. For manual control, **Begin Performance Run** still accepts an options struct and a fresh lowercase UUID v4. In `BeginPlay`, the viewport can exist with size `0x0`, and a capture begun then does not start. Begin from `Tick` once its size is above zero.
 4. Poll **Is Performance Run Window Ended** while active. Close once with **End Performance Run**. For failure, cancellation or timeout use false. After measurement call **Flush Blocking** with 10000 ms at a safe pause point. Record both return values. A successful flush alone cannot confirm a complete run. The default window is 120 warm-up intervals and 3600 measured intervals. No capture starts automatically.
-5. To launch all three games, add `-BaselineExe 'D:/A/Game.exe' -CandidateExe 'D:/B/Game.exe'` to the plan command in step 2. Use a new output path for every attempt. To pass game switches, add e.g. `-GameArgsJson '["-windowed","-ResX=1920","-ResY=1080"]'`. Use only trusted local game executables and a dedicated session without analytics credentials. Keep keys out of arguments, labels and plans. The launcher supplies the seven metadata variables to each child in turn and removes `FRAMEDASH_API_KEY`. Initialize the write-only key securely in the game. If you omit both paths, the script only writes the three environments and prints the comparison command for your own runner.
+5. To launch all three games, add `-BaselineExe 'D:/A/Game.exe' -CandidateExe 'D:/B/Game.exe'` (the `<Project>.exe` at the top of each packaged Windows folder) to the plan command in step 2. Use a new output path for every attempt. To pass game switches, add e.g. `-GameArgsJson '["-windowed","-ResX=1920","-ResY=1080"]'`. Use only trusted local game executables and a dedicated session without analytics credentials. Keep keys out of arguments, labels and plans. The launcher supplies the seven metadata variables to each child in turn and removes `FRAMEDASH_API_KEY`. Other variables pass through, so set the `events:write` key in a variable of your own in the shell that starts the launcher. Set `bAutoInitialize=False` and pass the value to `InitializeTelemetry`. If you omit both paths, the script only writes the three environments and prints the comparison command for your own runner.
 
 Exit the game after each route or let the test driver exit after flushing. Do not reuse a plan for another set. On the analysis machine run the printed `framedash run-diff` command with a matching CLI and server, project ID and `analytics:read` access within seven days. Check all three IDs and the configuration. Exit 0 indicates comparable evidence, 2 indicates inconclusive evidence and 1 indicates a command or API error.
+
+On Windows a normal exit always gives `0`, so the launcher goes on after a failed capture unless the game sets the code; this helper sets it after the normal shutdown, and unsent events are still saved for the next launch. It needs `"HAL/PlatformMisc.h"` and `"Misc/CoreDelegates.h"` (see the [complete sample](https://docs.framedash.dev/en/guides/ue5-performance-runs/)):
+
+```cpp
+void AMyGameMode::ExitAfterCapture(bool bSucceeded)
+{
+    if (!bSucceeded)
+    {
+        // Windows ignores the code of a normal exit, so set it once the normal shutdown has run.
+        FCoreDelegates::OnExit.AddLambda([] { FPlatformMisc::RequestExitWithStatus(true, 1); });
+    }
+    FPlatformMisc::RequestExit(false);
+}
+```
 
 The method is `ue5-subsystem-tick-v1`. Keep Development and Test, different RHIs, different UE or SDK versions, and Unity runs separate. The SDK labels `Development/D3D12` and `Test/D3D12` independently. Editor/PIE, Shipping, Debug, DebugGame, dedicated servers, NullRHI and non-Windows targets cannot start these captures. Keep focus, world, time dilation, viewport size and identity stable. Development timings include its own engine instrumentation. Validate shipping performance separately.
 
